@@ -5,11 +5,12 @@ use tokio_stream::{Stream, wrappers::ReceiverStream};
 use tonic::{Request, Response, Status, Streaming};
 
 use crate::{
+    audio::RATE,
     auth::Auth,
     config::Transport,
     proto::{
         ListVaRequest, ListVaResponse, VoiceVaRequest, VoiceVaResponse,
-        event_input::EventType as InputEvent, output_event::EventType,
+        event_input::EventType as InputEvent, output_event::EventType, voice_input::VoiceEncoding,
         voice_va_request::VoiceVaInputType as Input, voice_va_response::ResponseType,
         voice_virtual_agent_server::VoiceVirtualAgent,
     },
@@ -104,6 +105,7 @@ async fn relay(
     let Some(mut first) = first else {
         return Ok(());
     };
+    normalize_caller_audio(&mut first);
     let mut attachment = gateway.attach(&first, Transport::Grpc)?;
     let mut pending = first.voice_va_input_type.take();
     let input = attachment.input.clone();
@@ -124,6 +126,7 @@ async fn relay(
             }
             request = incoming.message(), if !half_closed && pending.is_none() => match request? {
                 Some(mut request) => {
+                    normalize_caller_audio(&mut request);
                     attachment.validate(&request)?;
                     if is_start(&request) { return Err(Status::failed_precondition("duplicate session start")); }
                     pending = request.voice_va_input_type.take();
@@ -167,6 +170,18 @@ async fn relay(
                     return Ok(());
                 }
             }
+        }
+    }
+}
+
+fn normalize_caller_audio(request: &mut VoiceVaRequest) {
+    if let Some(Input::AudioInput(frame)) = request.voice_va_input_type.as_mut() {
+        // Some WxCC frames omit codec metadata and carry native G.711 audio.
+        if frame.encoding == VoiceEncoding::UnspecifiedFormat as i32 {
+            frame.encoding = VoiceEncoding::MulawFormat as i32;
+        }
+        if frame.sample_rate_hertz == 0 {
+            frame.sample_rate_hertz = RATE as i32;
         }
     }
 }

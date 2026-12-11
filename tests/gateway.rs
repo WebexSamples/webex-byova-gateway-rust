@@ -140,6 +140,17 @@ async fn grpc_concurrent_stream_rejection_failed_stream_cleanup_and_session_capa
         tonic::Code::ResourceExhausted
     );
 
+    let mut sparse_audio = event(InputEvent::CustomEvent);
+    sparse_audio.customer_org_id.clear();
+    sparse_audio.conversation_id.clear();
+    sparse_audio.voice_va_input_type = Some(VoiceVaInputType::AudioInput(
+        webex_byova_gateway::proto::VoiceInput {
+            caller_audio: vec![255; 3].into(),
+            ..Default::default()
+        },
+    ));
+    tx.send(sparse_audio).await.unwrap();
+
     let mut continuation = event(InputEvent::NoInput);
     continuation.customer_org_id.clear();
     continuation.conversation_id.clear();
