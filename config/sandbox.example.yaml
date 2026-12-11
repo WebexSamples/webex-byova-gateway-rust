@@ -48,6 +48,12 @@ agents:
   #     app: projects/PROJECT/locations/us/apps/APP
   #     deployment: DEPLOYMENT
   #     output_linear24k: true
+  #     turn:
+  #       input_audio_encoding: linear16
+  #       input_sample_rate_hertz: 16000
+  #       input_stream_chunk_ms: 100
+  #     handoff:
+  #       transfer_metadata_keys: [session_escalated, transfer_to_agent]
   #
   # - id: "AWS Lex: Sandbox"
   #   name: Lex Sandbox
@@ -58,3 +64,9 @@ agents:
   #     alias_id: ALIAS
   #     locale: en_US
   #     transfer_intents: [TransferToAgent]
+
+# Use discovery instead of explicit Lex agents to keep Python's agent IDs.
+# lex_discovery:
+#   - region: us-east-1
+#     locale: en_US
+#     bot_names: [YOUR_SANDBOX_BOT]

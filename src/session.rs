@@ -96,10 +96,18 @@ impl Drop for Attachment {
 }
 
 impl Gateway {
-    pub async fn new(config: Config, shutdown: CancellationToken) -> Result<Self> {
+    pub async fn new(mut config: Config, shutdown: CancellationToken) -> Result<Self> {
         config.validate()?;
-        let mut agents = Vec::with_capacity(config.agents.len());
         let mut resources = crate::providers::Resources::default();
+        if !config.lex_discovery.is_empty() {
+            for discovery in std::mem::take(&mut config.lex_discovery) {
+                config
+                    .agents
+                    .extend(resources.discover_lex(&discovery).await?);
+            }
+            config.validate()?;
+        }
+        let mut agents = Vec::with_capacity(config.agents.len());
         for config in &config.agents {
             agents.push(Arc::new(Agent::load(config.clone(), &mut resources).await?));
         }
@@ -234,6 +242,7 @@ impl Gateway {
             output_tx,
             &agent.provider,
             session_sequence,
+            request.conversation_id.clone(),
         );
         let allow_partial = request.allow_partial_responses;
         tokio::spawn(async move {
@@ -357,6 +366,7 @@ pub(crate) struct Io {
     dtmf_timeout: i32,
     raw_socket_audio: bool,
     pub locale: String,
+    pub conversation_id: String,
     no_input: i32,
     streaming_prompt: bool,
     session_sequence: u64,
@@ -365,13 +375,14 @@ pub(crate) struct Io {
 }
 
 impl Io {
-    fn new(
+    pub(crate) fn new(
         config: &Config,
         transport: Transport,
         input: mpsc::Receiver<Input>,
         output: mpsc::Sender<VoiceVaResponse>,
         provider: &Provider,
         session_sequence: u64,
+        conversation_id: String,
     ) -> Self {
         let lex = matches!(provider, Provider::Lex(_));
         let long_dtmf_timeout =
@@ -388,6 +399,7 @@ impl Io {
             dtmf_timeout: if long_dtmf_timeout { 5000 } else { 3000 },
             raw_socket_audio: transport == Transport::Websocket && !lex,
             locale: "en-US".into(),
+            conversation_id,
             no_input: if transport == Transport::Grpc {
                 config.no_input_timeout_msec
             } else {
@@ -644,23 +656,6 @@ pub(crate) fn terminal(event: EventType, handoff: Option<&Struct>) -> VoiceVaRes
     }
 }
 
-pub(crate) fn transferred(data: &Struct) -> bool {
-    data.fields.iter().any(|(key, value)| {
-        let key = key.to_ascii_lowercase();
-        let matches = |name: &str| ["transfer", "handoff", "escalat", "live_agent", "human_agent"]
-            .iter().any(|pattern| name.contains(pattern));
-        let truthy = match value.kind.as_ref() {
-            Some(Kind::BoolValue(value)) => *value,
-            Some(Kind::NumberValue(value)) => *value != 0.0,
-            Some(Kind::StringValue(value)) => ["true", "1", "yes", "y", "on"].contains(&value.trim().to_ascii_lowercase().as_str()),
-            Some(Kind::NullValue(_)) => true,
-            _ => false,
-        };
-        (matches(&key) && truthy) || (["reason", "type", "action", "outcome"].contains(&key.as_str())
-            && matches!(value.kind.as_ref(), Some(Kind::StringValue(value)) if matches(&value.to_ascii_lowercase())))
-    })
-}
-
 pub(crate) fn validate_first(input: Input) -> Result<()> {
     ensure!(
         matches!(input, Input::EventInput(event) if event.event_type() == InputEvent::SessionStart),
@@ -681,7 +676,6 @@ mod tests {
             "params": {"summary": "  Needs help with billing  ", "routing_hint": "billing_specialist"}
         });
         let data = crate::websocket::to_struct(fields.as_object().unwrap().clone());
-        assert!(transferred(&data));
         let response = terminal(EventType::TransferToAgent, Some(&data));
         let metadata = response.output_events[0].metadata.as_ref().unwrap();
         assert_eq!(metadata.fields.len(), 2);

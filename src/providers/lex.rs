@@ -1,6 +1,6 @@
 use std::{io::Read, time::Duration};
 
-use anyhow::{Result, ensure};
+use anyhow::{Context, Result, ensure};
 use aws_sdk_lexruntimev2::{Client, primitives::ByteStream};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use bytes::Bytes;
@@ -9,12 +9,12 @@ use serde_json::{Value, json};
 
 use crate::{
     audio::{self, Resampler},
-    config::ProviderConfig,
+    config::{AgentConfig, LexDiscoveryConfig, ProviderConfig, Transport},
     proto::{
-        event_input::EventType as InputEvent, output_event::EventType,
+        Prompt, VoiceVaResponse, event_input::EventType as InputEvent, output_event::EventType,
         voice_va_request::VoiceVaInputType as Input,
     },
-    session::{Io, digits},
+    session::{Io, digits, terminal},
 };
 
 use super::Resources;
@@ -25,16 +25,137 @@ const PCM: &str = "audio/l16; rate=16000; channels=1";
 
 pub(crate) struct Lex {
     client: Client,
+    bot_name: String,
     bot_id: String,
     alias_id: String,
     locale: String,
     initial_message: String,
     no_input_text: Option<String>,
     transfer_intents: Vec<String>,
+    barge_in_enabled: bool,
+}
+
+fn valid_resource(name: &str) -> bool {
+    !name.is_empty()
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+}
+
+async fn aws_config(region: &str, resources: &mut Resources) -> aws_config::SdkConfig {
+    if let Some(aws) = resources.lex_configs.get(region) {
+        return aws.clone();
+    }
+    let aws = aws_config::defaults(aws_config::BehaviorVersion::latest())
+        .region(aws_config::Region::new(region.to_owned()))
+        .timeout_config(
+            aws_config::timeout::TimeoutConfig::builder()
+                .operation_timeout(Duration::from_secs(20))
+                .operation_attempt_timeout(Duration::from_secs(16))
+                .build(),
+        )
+        .load()
+        .await;
+    resources.lex_configs.insert(region.to_owned(), aws.clone());
+    aws
+}
+
+pub(super) async fn discover(
+    config: &LexDiscoveryConfig,
+    resources: &mut Resources,
+) -> Result<Vec<AgentConfig>> {
+    use aws_sdk_lexmodelsv2::types::{BotAliasStatus, BotStatus};
+
+    ensure!(
+        valid_resource(&config.region) && valid_resource(&config.locale),
+        "invalid Lex discovery region or locale"
+    );
+    let client = aws_sdk_lexmodelsv2::Client::new(&aws_config(&config.region, resources).await);
+    let catalog = async {
+        let mut agents = Vec::new();
+        let mut bots = client.list_bots().into_paginator().send();
+        while let Some(page) = bots.next().await {
+            let page = page.context("list AWS Lex bots")?;
+            for bot in page.bot_summaries() {
+                let (Some(bot_id), Some(name)) = (bot.bot_id(), bot.bot_name()) else {
+                    continue;
+                };
+                if bot.bot_status() != Some(&BotStatus::Available)
+                    || (!config.bot_names.is_empty()
+                        && !config.bot_names.iter().any(|candidate| candidate == name))
+                {
+                    continue;
+                }
+                let mut selected = None;
+                let mut aliases = client
+                    .list_bot_aliases()
+                    .bot_id(bot_id)
+                    .into_paginator()
+                    .send();
+                while let Some(page) = aliases.next().await {
+                    let page = page.context("list AWS Lex bot aliases")?;
+                    for alias in page.bot_alias_summaries() {
+                        let Some(id) = alias.bot_alias_id() else {
+                            continue;
+                        };
+                        if alias.bot_alias_status() != Some(&BotAliasStatus::Available)
+                            || (!config.include_draft_alias
+                                && alias.bot_version().is_none_or(|version| version == "DRAFT"))
+                        {
+                            continue;
+                        }
+                        let time = alias
+                            .last_updated_date_time()
+                            .or_else(|| alias.creation_date_time())
+                            .map(|time| (time.secs(), time.subsec_nanos()));
+                        let candidate = (time, id.to_owned());
+                        if selected.as_ref().is_none_or(|latest| &candidate > latest) {
+                            selected = Some(candidate);
+                        }
+                    }
+                }
+                let Some((_, alias_id)) = selected else {
+                    continue;
+                };
+                for (transport, prefix) in [
+                    (Transport::Grpc, "aws_lex_connector"),
+                    (Transport::Websocket, "aws_lex_websocket_connector"),
+                ] {
+                    if config.supports(transport) {
+                        let id = format!("{prefix}: {name}");
+                        agents.push(AgentConfig {
+                            name: name.into(),
+                            id,
+                            default: false,
+                            transports: vec![transport],
+                            provider: ProviderConfig::Lex {
+                                region: config.region.clone(),
+                                bot_id: bot_id.into(),
+                                alias_id: alias_id.clone(),
+                                locale: config.locale.clone(),
+                                initial_message: config.initial_message.clone(),
+                                no_input_text: config.no_input_text.clone(),
+                                transfer_intents: config.transfer_intents.clone(),
+                                barge_in_enabled: config.barge_in_enabled,
+                            },
+                        });
+                    }
+                }
+            }
+        }
+        ensure!(
+            !agents.is_empty(),
+            "Lex discovery found no configured bots with available aliases"
+        );
+        Ok(agents)
+    };
+    tokio::time::timeout(Duration::from_secs(60), catalog)
+        .await
+        .context("discover AWS Lex bot aliases")?
 }
 
 impl Lex {
-    pub(super) async fn load(config: &ProviderConfig, resources: &mut Resources) -> Result<Self> {
+    pub(super) async fn load(config: &AgentConfig, resources: &mut Resources) -> Result<Self> {
         let ProviderConfig::Lex {
             region,
             bot_id,
@@ -43,44 +164,35 @@ impl Lex {
             initial_message,
             no_input_text,
             transfer_intents,
-        } = config
+            barge_in_enabled,
+        } = &config.provider
         else {
             unreachable!("provider dispatch");
         };
         ensure!(
             [region, bot_id, alias_id, locale]
                 .iter()
-                .all(|name| !name.is_empty()
-                    && name
-                        .bytes()
-                        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))),
+                .all(|name| valid_resource(name)),
             "invalid Lex resource name"
         );
         let client = if let Some(client) = resources.lex_clients.get(region) {
             client.clone()
         } else {
-            let aws = aws_config::defaults(aws_config::BehaviorVersion::latest())
-                .region(aws_config::Region::new(region.clone()))
-                .timeout_config(
-                    aws_config::timeout::TimeoutConfig::builder()
-                        .operation_timeout(Duration::from_secs(20))
-                        .operation_attempt_timeout(Duration::from_secs(16))
-                        .build(),
-                )
-                .load()
-                .await;
+            let aws = aws_config(region, resources).await;
             let client = Client::new(&aws);
             resources.lex_clients.insert(region.clone(), client.clone());
             client
         };
         Ok(Self {
             client,
+            bot_name: config.name.clone(),
             bot_id: bot_id.clone(),
             alias_id: alias_id.clone(),
             locale: locale.clone(),
             initial_message: initial_message.clone(),
             no_input_text: no_input_text.clone(),
             transfer_intents: transfer_intents.clone(),
+            barge_in_enabled: *barge_in_enabled,
         })
     }
 
@@ -115,8 +227,10 @@ impl Lex {
 
         let mut audio = Vec::new();
         let mut active = false;
+        let mut collecting_digits = false;
         loop {
             let (content_type, input) = match io.next().await? {
+                Input::AudioInput(_) if collecting_digits => continue,
                 Input::AudioInput(frame) => {
                     let samples = io.normalize(&frame)?;
                     let (started, ended) = io.vad.observe(&samples)?;
@@ -124,8 +238,12 @@ impl Lex {
                         active = true;
                         io.event(EventType::StartOfInput).await?;
                     }
-                    audio.extend(samples);
-                    if !active && audio.len() > 1600 {
+                    audio.extend(
+                        samples
+                            .into_iter()
+                            .take(MAX_SAMPLES.saturating_sub(audio.len())),
+                    );
+                    if !active && !frame.is_single_utterance && audio.len() > 1600 {
                         audio.drain(..audio.len() - 1600);
                     }
                     if !ended
@@ -145,11 +263,18 @@ impl Lex {
                     (PCM, data)
                 }
                 Input::DtmfInput(input) => {
+                    collecting_digits = false;
                     active = false;
                     audio.clear();
-                    io.vad.end();
-                    io.event(EventType::EndOfInput).await?;
-                    (TEXT, digits(&input.dtmf_events).into_bytes())
+                    if io.vad.end() {
+                        io.event(EventType::EndOfInput).await?;
+                    }
+                    let digits = digits(&input.dtmf_events);
+                    if digits.len() != input.dtmf_events.len() {
+                        continue;
+                    }
+                    tracing::debug!(digit_count = digits.len(), "Lex received keypad input");
+                    (TEXT, digits.into_bytes())
                 }
                 Input::EventInput(event) => match event.event_type() {
                     InputEvent::SessionEnd => {
@@ -157,23 +282,24 @@ impl Lex {
                             .await?;
                         return Ok(());
                     }
-                    InputEvent::NoInput => match &self.no_input_text {
-                        Some(text) => (TEXT, text.as_bytes().to_vec()),
-                        None => {
-                            io.respond(crate::proto::VoiceVaResponse {
-                                output_events: vec![crate::proto::OutputEvent {
-                                    event_type: EventType::NoInput as i32,
-                                    name: "NO_INPUT".into(),
-                                    ..Default::default()
-                                }],
-                                ..Default::default()
-                            })
-                            .await?;
-                            continue;
+                    InputEvent::NoInput => {
+                        collecting_digits = false;
+                        audio.clear();
+                        active = false;
+                        io.vad.end();
+                        match &self.no_input_text {
+                            Some(text) => (TEXT, text.as_bytes().to_vec()),
+                            None => {
+                                io.respond(VoiceVaResponse::default()).await?;
+                                continue;
+                            }
                         }
-                    },
+                    }
                     InputEvent::StartOfDtmf => {
-                        io.event(EventType::StartOfInput).await?;
+                        collecting_digits = true;
+                        audio.clear();
+                        active = false;
+                        io.vad.end();
                         continue;
                     }
                     InputEvent::CustomEvent if !event.name.is_empty() => {
@@ -209,7 +335,7 @@ impl Lex {
         content_type: &str,
         input: Vec<u8>,
     ) -> Result<bool> {
-        let mut result = self
+        let result = self
             .client
             .recognize_utterance()
             .bot_id(&self.bot_id)
@@ -220,8 +346,30 @@ impl Lex {
             .response_content_type("audio/pcm")
             .input_stream(ByteStream::from(input))
             .send()
-            .await?;
+            .await;
+        let mut result = match result {
+            Ok(result) => result,
+            Err(error)
+                if error.as_service_error().is_some_and(|error| {
+                    error.is_throttling_exception()
+                        || error.is_internal_server_exception()
+                        || error.is_bad_gateway_exception()
+                        || error.is_dependency_failed_exception()
+                }) =>
+            {
+                tracing::warn!("Lex could not complete the caller turn");
+                io.prompt(
+                    Bytes::new(),
+                    "I'm having trouble processing your request. Please try again.",
+                    None,
+                )
+                .await?;
+                return Ok(false);
+            }
+            Err(error) => return Err(error.into()),
+        };
         let state = decode_header(result.session_state())?.unwrap_or(Value::Null);
+        let interpretations = decode_header(result.interpretations())?.unwrap_or(Value::Null);
         let messages = decode_header(result.messages())?.unwrap_or_else(|| json!([]));
         let text = messages
             .as_array()
@@ -230,25 +378,7 @@ impl Lex {
             .filter_map(|value| value.get("content")?.as_str())
             .collect::<Vec<_>>()
             .join(" ");
-        let intent = state
-            .pointer("/intent/name")
-            .and_then(Value::as_str)
-            .unwrap_or_default();
-        let action = state
-            .pointer("/dialogAction/type")
-            .and_then(Value::as_str)
-            .unwrap_or_default();
-        let transfer = self
-            .transfer_intents
-            .iter()
-            .any(|item| item.eq_ignore_ascii_case(intent));
-        let terminal = if transfer {
-            Some(EventType::TransferToAgent)
-        } else if action == "Close" {
-            Some(EventType::SessionEnd)
-        } else {
-            None
-        };
+        let outcome = terminal_event(&state, &interpretations, &self.transfer_intents);
         let mut pcm = Vec::new();
         while let Some(block) = result.audio_stream.next().await {
             let block = block?;
@@ -259,13 +389,139 @@ impl Lex {
             pcm.extend_from_slice(&block);
         }
         ensure!(pcm.len().is_multiple_of(2), "Lex returned unaligned PCM");
-        let raw = Resampler::new(16000, 8000)
+        let raw: Bytes = Resampler::new(16000, 8000)
             .process(audio::linear_samples(&pcm))
             .into_iter()
             .map(audio::to_mulaw)
             .collect();
-        io.prompt(raw, &text, terminal).await?;
-        Ok(terminal.is_some())
+        let event = outcome.as_ref().map(|outcome| outcome.event);
+        let mut response = VoiceVaResponse::default();
+        if let Some(outcome) = outcome {
+            use prost_types::{Struct, Value, value::Kind};
+            response = terminal(outcome.event, None);
+            let output = &mut response.output_events[0];
+            output.name = outcome.name.into();
+            output.metadata = Some(Struct {
+                fields: [
+                    ("reason", outcome.reason),
+                    ("intent_name", outcome.intent),
+                    ("bot_name", &self.bot_name),
+                    ("conversation_id", &io.conversation_id),
+                ]
+                .into_iter()
+                .map(|(key, value)| {
+                    (
+                        key.into(),
+                        Value {
+                            kind: Some(Kind::StringValue(value.into())),
+                        },
+                    )
+                })
+                .collect(),
+            });
+        }
+        if !raw.is_empty() || !text.is_empty() || event.is_some() {
+            let text = if !text.is_empty() || !raw.is_empty() {
+                text
+            } else if event == Some(EventType::TransferToAgent) {
+                "Let me transfer you to an agent.".into()
+            } else {
+                "Thank you for calling.".into()
+            };
+            response.prompts.push(Prompt {
+                text,
+                audio_content: if raw.is_empty() {
+                    raw
+                } else {
+                    audio::wav_mulaw(&raw)
+                },
+                is_barge_in_enabled: self.barge_in_enabled && event.is_none(),
+                ..Default::default()
+            });
+        }
+        tracing::debug!(terminal = event.is_some(), "received Lex turn response");
+        io.respond(response).await?;
+        Ok(event.is_some())
+    }
+}
+
+struct LexTerminal<'a> {
+    event: EventType,
+    name: &'static str,
+    reason: &'static str,
+    intent: &'a str,
+}
+
+fn terminal_event<'a>(
+    state: &'a Value,
+    interpretations: &'a Value,
+    transfer_intents: &[String],
+) -> Option<LexTerminal<'a>> {
+    let primary = interpretations.pointer("/0/intent");
+    let fallback = state.get("intent");
+    let field = |key: &str| {
+        primary
+            .and_then(|intent| intent.get(key))
+            .and_then(Value::as_str)
+            .or_else(|| {
+                fallback
+                    .and_then(|intent| intent.get(key))
+                    .and_then(Value::as_str)
+            })
+            .unwrap_or_default()
+    };
+    let name = field("name");
+    let intent_state = field("state");
+    let intent = if name.len() <= 128 && valid_resource(name) {
+        name
+    } else {
+        "unknown"
+    };
+    let outcome = |event, name, reason| {
+        Some(LexTerminal {
+            event,
+            name,
+            reason,
+            intent,
+        })
+    };
+    if transfer_intents
+        .iter()
+        .any(|intent| intent.eq_ignore_ascii_case(name))
+    {
+        return outcome(
+            EventType::TransferToAgent,
+            "lex_transfer_intent",
+            "transfer_intent",
+        );
+    }
+    if intent_state == "Failed"
+        || (intent_state == "ReadyForFulfillment" && name.eq_ignore_ascii_case("Agent"))
+    {
+        return outcome(
+            EventType::TransferToAgent,
+            "lex_intent_failed",
+            "intent_failed",
+        );
+    }
+    if name.eq_ignore_ascii_case("FallbackIntent") || name.eq_ignore_ascii_case("AIAgent") {
+        return None;
+    }
+    match intent_state {
+        "Fulfilled" => outcome(
+            EventType::SessionEnd,
+            "lex_intent_fulfilled",
+            "intent_fulfilled",
+        ),
+        "ReadyForFulfillment" => outcome(
+            EventType::SessionEnd,
+            "lex_intent_fulfilled",
+            "intent_ready_for_fulfillment",
+        ),
+        _ if state.pointer("/dialogAction/type").and_then(Value::as_str) == Some("Close") => {
+            outcome(EventType::SessionEnd, "lex_dialog_close", "dialog_close")
+        }
+        _ => None,
     }
 }
 
@@ -284,4 +540,48 @@ fn decode_header(header: Option<&str>) -> Result<Option<Value>> {
         "Lex response header expands beyond the limit"
     );
     Ok(Some(serde_json::from_slice(&input)?))
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+
+    #[test]
+    fn lex_intent_state_determines_handoff_without_ending_bedrock_turns() {
+        for (name, state, want) in [
+            ("BookHotel", "InProgress", None),
+            (
+                "BookHotel",
+                "ReadyForFulfillment",
+                Some(EventType::SessionEnd),
+            ),
+            ("BookHotel", "Fulfilled", Some(EventType::SessionEnd)),
+            ("BookHotel", "Failed", Some(EventType::TransferToAgent)),
+            (
+                "Agent",
+                "ReadyForFulfillment",
+                Some(EventType::TransferToAgent),
+            ),
+            ("FallbackIntent", "Fulfilled", None),
+            ("AIAgent", "Fulfilled", None),
+        ] {
+            let interpretations = json!([{"intent":{"name":name,"state":state}}]);
+            assert_eq!(
+                terminal_event(&Value::Null, &interpretations, &[]).map(|outcome| outcome.event),
+                want
+            );
+        }
+        let state = json!({"dialogAction":{"type":"Close"},"intent":{"name":"CustomAgent"}});
+        assert_eq!(
+            terminal_event(&state, &Value::Null, &[]).map(|outcome| outcome.event),
+            Some(EventType::SessionEnd)
+        );
+        assert_eq!(
+            terminal_event(&state, &Value::Null, &["customagent".into()])
+                .map(|outcome| outcome.event),
+            Some(EventType::TransferToAgent)
+        );
+    }
 }

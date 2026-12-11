@@ -44,6 +44,15 @@ pub fn from_mulaw(value: u8) -> i16 {
     }
 }
 
+pub(crate) fn to_alaw(value: i16) -> u8 {
+    let pcm = i32::from(value);
+    let sign_mask = if pcm >= 0 { 0xd5 } else { 0x55 };
+    let magnitude = if pcm >= 0 { pcm } else { -pcm - 1 } as u32;
+    let exponent = (magnitude.max(255).ilog2() - 7) as u8;
+    let mantissa = (magnitude >> (u32::from(exponent.max(1)) + 3)) as u8 & 15;
+    ((exponent << 4) | mantissa) ^ sign_mask
+}
+
 fn from_alaw(value: u8) -> i16 {
     let value = value ^ 0x55;
     let exponent = (value >> 4) & 7;
@@ -260,10 +269,11 @@ mod tests {
     use super::*;
 
     #[test]
-    fn mulaw_roundtrip_matches_g711_codewords() {
+    fn g711_roundtrip_matches_codewords() {
         for value in 0..=255 {
             let expected = if value == 127 { 255 } else { value };
             assert_eq!(to_mulaw(from_mulaw(value)), expected);
+            assert_eq!(to_alaw(from_alaw(value)), value);
         }
         let wav = wav_mulaw(&[255; 3]);
         assert_eq!(&wav[..4], b"RIFF");

@@ -21,10 +21,14 @@ From another terminal, run `curl -fsS http://127.0.0.1:8080/api/status` to read 
 | Provider | Settings |
 | --- | --- |
 | Local Audio | Set `audio_directory` to the directory with `welcome.wav`, `transferring.wav`, `goodbye.wav`, and `test-no-input.wav`. Use mono PCM16 WAV at 8–48 kHz and at most 30 seconds. Relative paths resolve from the process working directory. |
-| Google CES | Set the full `app` resource and optional `deployment` and `entry_agent`. Supply Google Application Default Credentials supported by `gcp_auth`, such as a mounted service-account credential file. Set `provider_transport: websocket` to use native CES WebSocket. The default is native CES gRPC. Set `output_linear24k: true` to request PCM and convert it to 8 kHz μ-law. |
-| Amazon Lex V2 | Set `region`, `bot_id`, `alias_id`, and `locale` for each published agent. Grant the gateway AWS identity `lex:RecognizeUtterance` and `lex:DeleteSession` on the configured alias. List the intents that should trigger handoff under `transfer_intents`. |
+| Google CES | Set the full `app` resource and optional `deployment` and `entry_agent`. Supply Google Application Default Credentials supported by `gcp_auth`, such as a mounted service-account credential file. Choose native CES gRPC (default) or `provider_transport: websocket`. Use `turn.input_audio_encoding` and `turn.input_sample_rate_hertz` for the provider input format. Set `output_linear24k: true` to request PCM and convert it to 8 kHz μ-law. |
+| Amazon Lex V2 | Set `region`, `bot_id`, `alias_id`, and `locale` to pin an alias, or use `lex_discovery` to find aliases at startup. Grant the gateway AWS identity `lex:RecognizeUtterance` and `lex:DeleteSession` on its runtime aliases. Use `transfer_intents` for additional handoff intents and `barge_in_enabled` for interruptible prompts. |
 
-The YAML format is specific to Rust. Use [the sandbox example](config/sandbox.example.yaml) to migrate Python settings, and keep agent IDs consistent with the WxCC flow. Agents appear on both transports by default. Use `transports: [grpc]` or `transports: [websocket]` to restrict discovery and routing. The gateway lists configured Lex bot aliases. Its operator surface is structured logs, gRPC/HTTP health, and loopback status. The Python dashboard, audio recording, and direct-provider audio lab remain separate tools.
+The YAML format is specific to Rust. Agents appear on both transports by default. Use `transports: [grpc]` or `transports: [websocket]` to restrict discovery and routing. GECX `turn` options control pacing, endpointing, prompt interruption, and leading silence. GECX `handoff` options configure which CES metadata flags and reasons signal transfer. [Sandbox configuration example](config/sandbox.example.yaml)
+
+Lex discovery uses `lex:ListBots` and `lex:ListBotAliases` to pick the most recently updated available published alias for each matching bot. Configure `bot_names` to limit the bots exposed by the gateway. To include draft aliases, set `include_draft_alias: true`. Discovery preserves `aws_lex_connector: <name>` on gRPC and `aws_lex_websocket_connector: <name>` on WebSocket. Restart the gateway to refresh discovered aliases. [AWS Lex V2 permissions](https://docs.aws.amazon.com/service-authorization/latest/reference/list_lex-v2.html)
+
+The operator surface is structured logs, gRPC/HTTP health, and loopback status. The Python dashboard, audio recording, and direct-provider audio lab remain separate tools.
 
 ## Package for AWS sandbox testing
 
@@ -53,8 +57,14 @@ The Apple Silicon benchmark used three fresh processes per implementation. Each 
 | RSS with eight open sessions | 87.8 MiB | 13.1 MiB |
 | Median first prompt latency | 223.5 ms | 2.7 ms |
 
-The memory comparison covers the Local Audio path without caller speech. The Rust tree has about 3,950 handwritten runtime lines including its protobuf build script. The Python baseline has about 17,540 in `main.py` and `src/`. Those counts include different operator tooling.
+The memory comparison covers the original Local Audio build without caller speech. At the time of that benchmark Rust had about 3,950 handwritten runtime lines including its protobuf build script. The Python baseline had about 17,540 in `main.py` and `src/`. Those counts include different operator tooling.
 
 ## Validation scope
 
-Local tests cover the Webex wire paths and regression cases for μ-law, streaming resampling, recorded speech detection, and CES handoff mapping. Both listeners passed a local TLS smoke test. The Linux ARM64 image booted and passed its health probe as UID 10001 with a read-only root filesystem. Authenticated Webex traffic, live Google CES and Lex calls, BYODS writes, and call quality on AWS still need sandbox validation.
+The live Lex integration test sends spoken WAV fixtures through the gateway's gRPC and WebSocket listeners to the AWS sandbox bot. It checks bot discovery, a spoken slot prompt, keypad input, no input, handoff, and session close. Set `AWS_REGION`, `BYOVA_LEX_LIVE_BOT_ID`, `BYOVA_LEX_LIVE_BOT_NAME`, `BYOVA_LEX_LIVE_ALIAS_ID`, `BYOVA_LEX_LIVE_HOTEL_WAV`, and `BYOVA_LEX_LIVE_AGENT_WAV` before running it. The WAV files are mono PCM16 with the phrases “I would like to book a hotel” and “Can I talk to an agent.”
+
+```sh
+cargo test --locked --test gateway lex_live_voice_and_handoff -- --ignored
+```
+
+Offline GECX tests cover audio chunk sizing, PCM endpoint silence, leading audio, and delayed handoff. Live Google CES and end-to-end WxCC calls using these provider changes remain unverified.

@@ -22,7 +22,10 @@ pub struct Config {
     pub speech_threshold: f32,
     #[serde(default = "speech_silence")]
     pub end_silence_ms: u32,
+    #[serde(default)]
     pub agents: Vec<AgentConfig>,
+    #[serde(default)]
+    pub lex_discovery: Vec<LexDiscoveryConfig>,
 }
 
 #[derive(Clone, Deserialize)]
@@ -110,6 +113,32 @@ pub struct AgentConfig {
 }
 
 #[derive(Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LexDiscoveryConfig {
+    pub region: String,
+    pub locale: String,
+    #[serde(default)]
+    pub bot_names: Vec<String>,
+    #[serde(default)]
+    pub transports: Vec<Transport>,
+    #[serde(default)]
+    pub include_draft_alias: bool,
+    #[serde(default = "hello")]
+    pub initial_message: String,
+    pub no_input_text: Option<String>,
+    #[serde(default)]
+    pub transfer_intents: Vec<String>,
+    #[serde(default)]
+    pub barge_in_enabled: bool,
+}
+
+impl LexDiscoveryConfig {
+    pub(crate) fn supports(&self, transport: Transport) -> bool {
+        self.transports.is_empty() || self.transports.contains(&transport)
+    }
+}
+
+#[derive(Clone, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
 pub enum ProviderConfig {
     Local {
@@ -126,6 +155,10 @@ pub enum ProviderConfig {
         output_linear24k: bool,
         #[serde(default)]
         provider_transport: Option<Transport>,
+        #[serde(default)]
+        turn: GecxTurnConfig,
+        #[serde(default)]
+        handoff: GecxHandoffConfig,
     },
     Lex {
         region: String,
@@ -137,7 +170,141 @@ pub enum ProviderConfig {
         no_input_text: Option<String>,
         #[serde(default)]
         transfer_intents: Vec<String>,
+        #[serde(default)]
+        barge_in_enabled: bool,
     },
+}
+
+#[derive(Clone, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct GecxHandoffConfig {
+    pub transfer_metadata_keys: Vec<String>,
+    pub transfer_reason_keywords: Vec<String>,
+    pub transfer_reason_metadata_keys: Vec<String>,
+}
+
+impl Default for GecxHandoffConfig {
+    fn default() -> Self {
+        Self {
+            transfer_metadata_keys: [
+                "transfer",
+                "transfer_to_agent",
+                "transfer_to_human",
+                "escalate",
+                "escalation",
+                "escalated",
+                "session_escalated",
+                "handoff",
+                "human_handoff",
+                "live_agent_handoff",
+            ]
+            .map(String::from)
+            .into(),
+            transfer_reason_keywords: [
+                "transfer",
+                "escalat",
+                "human",
+                "live agent",
+                "live_agent",
+                "handoff",
+            ]
+            .map(String::from)
+            .into(),
+            transfer_reason_metadata_keys: [
+                "reason",
+                "end_reason",
+                "type",
+                "status",
+                "intent",
+                "action",
+                "outcome",
+            ]
+            .map(String::from)
+            .into(),
+        }
+    }
+}
+
+#[derive(Clone, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct GecxTurnConfig {
+    pub input_audio_encoding: GecxInputEncoding,
+    pub input_sample_rate_hertz: u32,
+    pub barge_in_enabled: bool,
+    pub enable_partial_responses: bool,
+    pub input_preroll_ms: u32,
+    pub input_holdback_ms: u32,
+    pub input_pause_preroll_ms: u32,
+    pub input_stream_chunk_ms: u32,
+    pub input_queue_max_chunks: usize,
+    pub input_queue_put_timeout_ms: u64,
+    pub speech_end_grace_ms: u64,
+    pub endpointing_silence_ms: u32,
+    pub turn_response_timeout_seconds: u64,
+    pub terminal_response_grace_seconds: u64,
+    pub suppress_long_leading_audio: bool,
+    pub output_leading_audio_min_ms: u32,
+    pub output_speech_rms_threshold: u32,
+    pub output_speech_start_frames: usize,
+    pub output_speech_preroll_ms: u32,
+}
+
+#[derive(Clone, Copy, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GecxInputEncoding {
+    Mulaw,
+    Alaw,
+    Linear16,
+}
+
+impl Default for GecxTurnConfig {
+    fn default() -> Self {
+        Self {
+            input_audio_encoding: GecxInputEncoding::Mulaw,
+            input_sample_rate_hertz: 8000,
+            barge_in_enabled: false,
+            enable_partial_responses: true,
+            input_preroll_ms: 500,
+            input_holdback_ms: 250,
+            input_pause_preroll_ms: 250,
+            input_stream_chunk_ms: 100,
+            input_queue_max_chunks: 20,
+            input_queue_put_timeout_ms: 50,
+            speech_end_grace_ms: 1000,
+            endpointing_silence_ms: 2000,
+            turn_response_timeout_seconds: 30,
+            terminal_response_grace_seconds: 3,
+            suppress_long_leading_audio: true,
+            output_leading_audio_min_ms: 5000,
+            output_speech_rms_threshold: 200,
+            output_speech_start_frames: 2,
+            output_speech_preroll_ms: 100,
+        }
+    }
+}
+
+impl GecxTurnConfig {
+    pub(crate) fn validate(&self) -> Result<()> {
+        ensure!(
+            (8000..=48000).contains(&self.input_sample_rate_hertz)
+                && self.input_preroll_ms <= 2000
+                && self.input_holdback_ms <= 500
+                && self.input_pause_preroll_ms <= 1000
+                && (20..=100).contains(&self.input_stream_chunk_ms)
+                && (1..=200).contains(&self.input_queue_max_chunks)
+                && self.input_queue_put_timeout_ms <= 1000
+                && self.speech_end_grace_ms <= 5000
+                && self.endpointing_silence_ms <= 5000
+                && (1..=120).contains(&self.turn_response_timeout_seconds)
+                && self.terminal_response_grace_seconds <= 10
+                && (1000..=60000).contains(&self.output_leading_audio_min_ms)
+                && (1..=4000).contains(&self.output_speech_rms_threshold)
+                && (1..=10).contains(&self.output_speech_start_frames)
+                && self.output_speech_preroll_ms <= 1000,
+            "GECX turn settings are out of range"
+        );
+        Ok(())
+    }
 }
 
 impl Config {
@@ -150,6 +317,24 @@ impl Config {
     }
 
     pub fn validate(&self) -> Result<()> {
+        for agent in &self.agents {
+            if let ProviderConfig::Gecx { turn, handoff, .. } = &agent.provider {
+                turn.validate()?;
+                for patterns in [
+                    &handoff.transfer_metadata_keys,
+                    &handoff.transfer_reason_keywords,
+                    &handoff.transfer_reason_metadata_keys,
+                ] {
+                    ensure!(
+                        patterns.len() <= 64
+                            && patterns
+                                .iter()
+                                .all(|pattern| !pattern.trim().is_empty() && pattern.len() <= 128),
+                        "invalid GECX handoff patterns"
+                    );
+                }
+            }
+        }
         ensure!(
             self.grpc.is_some() || self.websocket.is_some(),
             "enable at least one transport"
@@ -252,7 +437,12 @@ impl Config {
                 defaults += usize::from(agent.default);
             }
             ensure!(
-                !ids.is_empty() && defaults <= 1,
+                (!ids.is_empty()
+                    || self
+                        .lex_discovery
+                        .iter()
+                        .any(|config| config.supports(transport)))
+                    && defaults <= 1,
                 "configure at least one agent and at most one default on {transport:?}"
             );
         }

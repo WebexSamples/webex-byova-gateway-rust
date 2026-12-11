@@ -10,7 +10,7 @@ use googleapis_tonic_google_cloud_ces_v1::google::cloud::ces::v1::{
     session_output::OutputType,
 };
 use serde_json::{Value, json};
-use tokio::{net::TcpStream, sync::mpsc, task::JoinHandle};
+use tokio::{net::TcpStream, task::JoinHandle};
 use tokio_tungstenite::{
     MaybeTlsStream, WebSocketStream, connect_async_with_config,
     tungstenite::{Message, client::IntoClientRequest, protocol::WebSocketConfig},
@@ -28,7 +28,7 @@ pub(super) struct Incoming {
 pub(super) async fn open(
     url: &str,
     token: &str,
-    mut rx: mpsc::Receiver<BidiSessionClientMessage>,
+    mut messages: impl tokio_stream::Stream<Item = BidiSessionClientMessage> + Send + Unpin + 'static,
 ) -> Result<Incoming> {
     let mut request = url.into_client_request()?;
     let mut authorization: tokio_tungstenite::tungstenite::http::HeaderValue =
@@ -49,7 +49,7 @@ pub(super) async fn open(
     .await??;
     let (mut sink, source) = socket.split();
     let writer = tokio::spawn(async move {
-        while let Some(message) = rx.recv().await {
+        while let Some(message) = messages.next().await {
             let json = serialize(message)?.to_string();
             tokio::time::timeout(
                 Duration::from_secs(3),

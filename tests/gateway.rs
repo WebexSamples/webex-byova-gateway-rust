@@ -320,6 +320,17 @@ async fn start() -> (
 ) {
     let mut config = Config::load(std::path::Path::new("config/local.yaml")).unwrap();
     config.max_sessions = 1;
+    start_config(config).await
+}
+
+async fn start_config(
+    config: Config,
+) -> (
+    VoiceVirtualAgentClient<Channel>,
+    Channel,
+    SocketAddr,
+    Gateway,
+) {
     let shutdown = CancellationToken::new();
     let gateway = Gateway::new(config.clone(), shutdown.clone())
         .await
@@ -361,6 +372,183 @@ async fn start() -> (
         ws_addr,
         gateway,
     )
+}
+
+#[tokio::test]
+#[ignore = "requires AWS credentials, a sandbox Lex bot, and two spoken WAV fixtures"]
+async fn lex_live_voice_and_handoff() {
+    use base64::{Engine, engine::general_purpose::STANDARD};
+    use webex_byova_gateway::{
+        audio::load_prompt,
+        config::{LexDiscoveryConfig, ProviderConfig},
+        proto::{DtmfDigits, VoiceInput, voice_input::VoiceEncoding},
+    };
+
+    let env = |name: &str| std::env::var(name).unwrap_or_else(|_| panic!("missing {name}"));
+    let speech = |name: &str| load_prompt(std::path::Path::new(&env(name))).unwrap();
+    let hotel = speech("BYOVA_LEX_LIVE_HOTEL_WAV");
+    let agent = speech("BYOVA_LEX_LIVE_AGENT_WAV");
+    let mut config = Config::load(std::path::Path::new("config/local.yaml")).unwrap();
+    let bot_name = env("BYOVA_LEX_LIVE_BOT_NAME");
+    let mut discovery = config.clone();
+    discovery.lex_discovery.push(LexDiscoveryConfig {
+        region: env("AWS_REGION"),
+        locale: "en_US".into(),
+        bot_names: vec![bot_name.clone()],
+        transports: Vec::new(),
+        include_draft_alias: false,
+        initial_message: String::new(),
+        no_input_text: None,
+        transfer_intents: Vec::new(),
+        barge_in_enabled: false,
+    });
+    let discovery = Gateway::new(discovery, CancellationToken::new())
+        .await
+        .unwrap();
+    for (transport, prefix) in [
+        (Transport::Grpc, "aws_lex_connector"),
+        (Transport::Websocket, "aws_lex_websocket_connector"),
+    ] {
+        assert!(
+            discovery
+                .list(transport)
+                .iter()
+                .any(|agent| agent.virtual_agent_id == format!("{prefix}: {bot_name}"))
+        );
+    }
+    config.agents[0].provider = ProviderConfig::Lex {
+        region: env("AWS_REGION"),
+        bot_id: env("BYOVA_LEX_LIVE_BOT_ID"),
+        alias_id: env("BYOVA_LEX_LIVE_ALIAS_ID"),
+        locale: "en_US".into(),
+        initial_message: String::new(),
+        no_input_text: None,
+        transfer_intents: Vec::new(),
+        barge_in_enabled: false,
+    };
+    let (mut client, _, addr, gateway) = start_config(config).await;
+    let (tx, rx) = mpsc::channel(4);
+    tx.send(event(InputEvent::SessionStart)).await.unwrap();
+    let mut response = client
+        .process_caller_input(ReceiverStream::new(rx))
+        .await
+        .unwrap()
+        .into_inner();
+    let assert_audio = |response: &VoiceVaResponse| {
+        assert!(
+            response.prompts.iter().any(|prompt| {
+                let audio = &prompt.audio_content;
+                audio.len() > 844
+                    && audio.starts_with(b"RIFF")
+                    && audio[44..].iter().any(|sample| *sample != 255)
+                    && !prompt.is_barge_in_enabled
+            }),
+            "Expected audible WAV, got events {:?} and prompt sizes {:?}",
+            response.output_events,
+            response
+                .prompts
+                .iter()
+                .map(|prompt| (prompt.audio_content.len(), &prompt.text))
+                .collect::<Vec<_>>()
+        );
+    };
+    assert!(lex_final(&mut response).await.prompts.is_empty());
+    tx.send(event(InputEvent::NoInput)).await.unwrap();
+    assert!(lex_final(&mut response).await.prompts.is_empty());
+    let mut spoken = event(InputEvent::SessionStart);
+    spoken.voice_va_input_type = Some(VoiceVaInputType::AudioInput(VoiceInput {
+        caller_audio: hotel.clone(),
+        encoding: VoiceEncoding::MulawFormat as i32,
+        sample_rate_hertz: 8000,
+        is_single_utterance: true,
+        ..Default::default()
+    }));
+    tx.send(spoken).await.unwrap();
+    let slot = lex_final(&mut response).await;
+    assert_audio(&slot);
+    assert!(
+        slot.prompts
+            .iter()
+            .any(|prompt| prompt.text.to_lowercase().contains("city")),
+        "{:?}",
+        slot.prompts.iter().map(|p| &p.text).collect::<Vec<_>>()
+    );
+    tx.send(event(InputEvent::StartOfDtmf)).await.unwrap();
+    let mut dtmf = event(InputEvent::StartOfDtmf);
+    dtmf.voice_va_input_type = Some(VoiceVaInputType::DtmfInput(DtmfInputs {
+        dtmf_events: vec![DtmfDigits::DtmfDigitSix as i32],
+    }));
+    tx.send(dtmf).await.unwrap();
+    let keypad = lex_final(&mut response).await;
+    assert!(keypad.output_events.is_empty());
+    assert_audio(&keypad);
+    tx.send(event(InputEvent::SessionEnd)).await.unwrap();
+    assert!(
+        lex_final(&mut response)
+            .await
+            .output_events
+            .iter()
+            .any(|e| e.event_type() == EventType::SessionEnd)
+    );
+    drop(tx);
+    idle(&gateway).await;
+
+    let (mut socket, _) = connect_async(format!("ws://{addr}/v1/va")).await.unwrap();
+    write_ws(
+        &mut socket,
+        frame(1, json!({"event_input": {"event_type": "SESSION_START"}})),
+    )
+    .await;
+    let _ = lex_ws_final(&mut socket).await;
+    write_ws(
+        &mut socket,
+        frame(
+            2,
+            json!({"audio_input": {
+                "caller_audio_b64": STANDARD.encode(agent), "encoding": "MULAW_FORMAT",
+                "sample_rate_hertz": 8000, "is_single_utterance": true
+            }}),
+        ),
+    )
+    .await;
+    let transfer = lex_ws_final(&mut socket).await;
+    assert_eq!(
+        transfer["output_events"][0]["event_type"], "TRANSFER_TO_AGENT",
+        "{transfer}"
+    );
+    assert_eq!(transfer["output_events"][0]["name"], "lex_intent_failed");
+    socket.close(None).await.unwrap();
+    idle(&gateway).await;
+}
+
+async fn lex_final(response: &mut tonic::Streaming<VoiceVaResponse>) -> VoiceVaResponse {
+    tokio::time::timeout(Duration::from_secs(25), async {
+        loop {
+            let value = response.message().await.unwrap().unwrap();
+            if value.response_type() == ResponseType::Final {
+                return value;
+            }
+        }
+    })
+    .await
+    .unwrap()
+}
+
+async fn lex_ws_final<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
+    socket: &mut tokio_tungstenite::WebSocketStream<S>,
+) -> Value {
+    tokio::time::timeout(Duration::from_secs(25), async {
+        loop {
+            let value: Value =
+                serde_json::from_str(&socket.next().await.unwrap().unwrap().into_text().unwrap())
+                    .unwrap();
+            if value["payload"]["response_type"] == "FINAL" {
+                return value["payload"].clone();
+            }
+        }
+    })
+    .await
+    .unwrap()
 }
 
 fn event(event: InputEvent) -> VoiceVaRequest {

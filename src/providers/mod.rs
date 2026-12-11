@@ -1,4 +1,5 @@
 mod gecx;
+mod gecx_audio;
 mod gecx_socket;
 mod lex;
 
@@ -22,8 +23,18 @@ use crate::{
 pub struct Resources {
     google_auth: Option<Arc<dyn gcp_auth::TokenProvider>>,
     google_channels: HashMap<String, Channel>,
+    lex_configs: HashMap<String, aws_config::SdkConfig>,
     lex_clients: HashMap<String, aws_sdk_lexruntimev2::Client>,
     local_audio: HashMap<PathBuf, Local>,
+}
+
+impl Resources {
+    pub(crate) async fn discover_lex(
+        &mut self,
+        config: &crate::config::LexDiscoveryConfig,
+    ) -> Result<Vec<AgentConfig>> {
+        lex::discover(config, self).await
+    }
 }
 
 pub struct Agent {
@@ -33,7 +44,7 @@ pub struct Agent {
 
 pub(crate) enum Provider {
     Local(Local),
-    Gecx(gecx::Gecx),
+    Gecx(Box<gecx::Gecx>),
     Lex(lex::Lex),
 }
 
@@ -61,12 +72,10 @@ impl Agent {
                 };
                 Provider::Local(local)
             }
-            ProviderConfig::Gecx { .. } => {
-                Provider::Gecx(gecx::Gecx::load(&config.provider, resources).await?)
-            }
-            ProviderConfig::Lex { .. } => {
-                Provider::Lex(lex::Lex::load(&config.provider, resources).await?)
-            }
+            ProviderConfig::Gecx { .. } => Provider::Gecx(Box::new(
+                gecx::Gecx::load(&config.provider, resources).await?,
+            )),
+            ProviderConfig::Lex { .. } => Provider::Lex(lex::Lex::load(&config, resources).await?),
         };
         Ok(Self { config, provider })
     }

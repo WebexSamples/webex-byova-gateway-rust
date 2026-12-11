@@ -167,6 +167,29 @@ dependencies = [
 ]
 
 [[package]]
+name = "aws-sdk-lexmodelsv2"
+version = "1.138.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "1a40471dd8efcc587eba6bf43561407a21e6e4844eeac14af90a1c1a85251e20"
+dependencies = [
+ "arc-swap",
+ "aws-credential-types",
+ "aws-runtime",
+ "aws-smithy-async",
+ "aws-smithy-http",
+ "aws-smithy-json",
+ "aws-smithy-observability",
+ "aws-smithy-runtime",
+ "aws-smithy-runtime-api",
+ "aws-smithy-schema",
+ "aws-smithy-types",
+ "aws-types",
+ "fastrand",
+ "regex-lite",
+ "tracing",
+]
+
+[[package]]
 name = "aws-sdk-lexruntimev2"
 version = "1.126.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3108,6 +3131,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "aws-config",
+ "aws-sdk-lexmodelsv2",
  "aws-sdk-lexruntimev2",
  "axum",
  "axum-server",
