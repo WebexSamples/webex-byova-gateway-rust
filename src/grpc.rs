@@ -75,6 +75,7 @@ impl VoiceVirtualAgent for Service {
                     "conversation already has an active stream" => "active_stream",
                     "conversation already exists" => "existing_conversation",
                     "invalid conversation fields" => "invalid_conversation_fields",
+                    "conversation identity is required" => "missing_conversation_identity",
                     "request changed conversation identity" => "changed_conversation_identity",
                     "invalid caller input" => "invalid_caller_input",
                     "SESSION_START is required" => "missing_session_start",

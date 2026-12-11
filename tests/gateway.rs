@@ -140,6 +140,16 @@ async fn grpc_concurrent_stream_rejection_failed_stream_cleanup_and_session_capa
         tonic::Code::ResourceExhausted
     );
 
+    let mut continuation = event(InputEvent::NoInput);
+    continuation.customer_org_id.clear();
+    continuation.conversation_id.clear();
+    tx.send(continuation).await.unwrap();
+    assert!(
+        recv_grpc(&mut active).await.prompts[0]
+            .text
+            .contains("did not hear")
+    );
+
     let mut invalid = event(InputEvent::NoInput);
     invalid.customer_org_id = "wrong-organization".into();
     tx.send(invalid).await.unwrap();

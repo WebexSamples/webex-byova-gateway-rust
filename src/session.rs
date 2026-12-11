@@ -65,9 +65,13 @@ pub struct Attachment {
 
 impl Attachment {
     pub fn validate(&self, request: &VoiceVaRequest) -> Result<(), Status> {
-        validate(request)?;
-        if self.key.org != request.customer_org_id
-            || self.key.conversation != request.conversation_id
+        validate_input(request)?;
+        // WxCC can omit IDs after the first message on a gRPC stream.
+        let inherits_identity = self.key.transport == Transport::Grpc;
+        if (self.key.org != request.customer_org_id
+            && !(inherits_identity && request.customer_org_id.is_empty()))
+            || (self.key.conversation != request.conversation_id
+                && !(inherits_identity && request.conversation_id.is_empty()))
             || (!request.virtual_agent_id.is_empty()
                 && request.virtual_agent_id != self.session.agent.config.id)
         {
@@ -141,7 +145,12 @@ impl Gateway {
         request: &VoiceVaRequest,
         transport: Transport,
     ) -> Result<Attachment, Status> {
-        validate(request)?;
+        if !valid_id(&request.customer_org_id) || !valid_id(&request.conversation_id) {
+            return Err(Status::invalid_argument(
+                "conversation identity is required",
+            ));
+        }
+        validate_input(request)?;
         if self.0.shutdown.is_cancelled() {
             return Err(Status::unavailable("gateway is shutting down"));
         }
@@ -273,12 +282,8 @@ impl Gateway {
     }
 }
 
-fn validate(request: &VoiceVaRequest) -> Result<(), Status> {
-    if !valid_id(&request.customer_org_id)
-        || !valid_id(&request.conversation_id)
-        || request.virtual_agent_id.len() > 512
-        || request.vendor_specific_config.len() > 16384
-    {
+fn validate_input(request: &VoiceVaRequest) -> Result<(), Status> {
+    if request.virtual_agent_id.len() > 512 || request.vendor_specific_config.len() > 16384 {
         return Err(Status::invalid_argument("invalid conversation fields"));
     }
     match request.voice_va_input_type.as_ref() {
