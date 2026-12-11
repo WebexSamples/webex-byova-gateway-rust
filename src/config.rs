@@ -70,7 +70,8 @@ pub enum DataSourceAuth {
         client_id_env: String,
         client_secret_env: String,
         org_id_env: String,
-        owner_token_env: String,
+        owner_token_env: Option<String>,
+        owner_oauth: Option<RefreshConfig>,
     },
     OauthRefresh {
         client_id_env: String,
@@ -78,6 +79,15 @@ pub enum DataSourceAuth {
         refresh_token_env: String,
         refresh_token_file: Option<PathBuf>,
     },
+}
+
+#[derive(Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RefreshConfig {
+    pub client_id_env: String,
+    pub client_secret_env: String,
+    pub refresh_token_env: String,
+    pub refresh_token_file: Option<PathBuf>,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, Hash, PartialEq)]
@@ -199,6 +209,21 @@ impl Config {
                     !jwt.audience.trim().is_empty() && !jwt.subject.trim().is_empty(),
                     "set JWT audience and subject"
                 );
+                if let Some(DataSource {
+                    auth:
+                        DataSourceAuth::ServiceApp {
+                            owner_token_env,
+                            owner_oauth,
+                            ..
+                        },
+                    ..
+                }) = &listener.datasource
+                {
+                    ensure!(
+                        owner_token_env.is_some() != owner_oauth.is_some(),
+                        "configure exactly one Service App owner credential"
+                    );
+                }
                 ensure!(
                     !listener.allow_unauthenticated_loopback,
                     "JWT and local bypass are mutually exclusive"

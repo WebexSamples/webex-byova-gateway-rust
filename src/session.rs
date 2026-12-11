@@ -210,7 +210,13 @@ impl Gateway {
         });
         let attachment = Self::lease(key.clone(), session.clone())?;
         sessions.insert(key.clone(), session.clone());
-        self.0.started.fetch_add(1, Ordering::Relaxed);
+        let session_sequence = self.0.started.fetch_add(1, Ordering::Relaxed) + 1;
+        tracing::info!(
+            session_sequence,
+            ?transport,
+            provider = agent.provider.name(),
+            "conversation started"
+        );
         let gateway = self.clone();
         let io = Io::new(
             &self.0.config,
@@ -218,6 +224,7 @@ impl Gateway {
             input_rx,
             output_tx,
             &agent.provider,
+            session_sequence,
         );
         let allow_partial = request.allow_partial_responses;
         tokio::spawn(async move {
@@ -230,6 +237,7 @@ impl Gateway {
             if result.is_err() {
                 gateway.0.failed.fetch_add(1, Ordering::Relaxed);
                 tracing::warn!(
+                    session_sequence,
                     provider = agent.provider.name(),
                     stage = "conversation",
                     "provider session failed"
@@ -346,6 +354,9 @@ pub(crate) struct Io {
     pub locale: String,
     no_input: i32,
     streaming_prompt: bool,
+    session_sequence: u64,
+    started_at: tokio::time::Instant,
+    sent_audio: bool,
 }
 
 impl Io {
@@ -355,6 +366,7 @@ impl Io {
         input: mpsc::Receiver<Input>,
         output: mpsc::Sender<VoiceVaResponse>,
         provider: &Provider,
+        session_sequence: u64,
     ) -> Self {
         let lex = matches!(provider, Provider::Lex(_));
         let long_dtmf_timeout =
@@ -377,12 +389,24 @@ impl Io {
                 0
             },
             streaming_prompt: false,
+            session_sequence,
+            started_at: tokio::time::Instant::now(),
+            sent_audio: false,
         }
     }
 
     pub async fn next(&mut self) -> Result<Input> {
         match tokio::time::timeout(self.idle, self.input.recv()).await {
-            Ok(Some(input)) => Ok(input),
+            Ok(Some(input)) => {
+                if matches!(&input, Input::EventInput(event) if event.event_type() == InputEvent::NoInput)
+                {
+                    tracing::info!(
+                        session_sequence = self.session_sequence,
+                        "caller no-input event"
+                    );
+                }
+                Ok(input)
+            }
             _ => Ok(Input::EventInput(crate::proto::EventInput {
                 event_type: InputEvent::SessionEnd as i32,
                 ..Default::default()
@@ -407,6 +431,25 @@ impl Io {
 
     pub async fn respond(&mut self, mut response: VoiceVaResponse) -> Result<()> {
         let terminal = is_terminal(&response);
+        let first_audio = !self.sent_audio
+            && response
+                .prompts
+                .iter()
+                .any(|prompt| !prompt.audio_content.is_empty());
+        let terminal_event = terminal
+            .then(|| {
+                response
+                    .output_events
+                    .iter()
+                    .find(|event| {
+                        matches!(
+                            event.event_type(),
+                            EventType::SessionEnd | EventType::TransferToAgent
+                        )
+                    })
+                    .map(|event| event.event_type().as_str_name())
+            })
+            .flatten();
         let session_end = response
             .output_events
             .iter()
@@ -440,6 +483,21 @@ impl Io {
             }
         }
         tokio::time::timeout(Duration::from_secs(2), self.output.send(response)).await??;
+        if first_audio {
+            self.sent_audio = true;
+            tracing::info!(
+                session_sequence = self.session_sequence,
+                elapsed_ms = self.started_at.elapsed().as_millis() as u64,
+                "queued first prompt audio"
+            );
+        }
+        if let Some(event) = terminal_event {
+            tracing::info!(
+                session_sequence = self.session_sequence,
+                event,
+                "queued terminal response"
+            );
+        }
         Ok(())
     }
 

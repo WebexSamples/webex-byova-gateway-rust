@@ -396,3 +396,39 @@ async fn idle(gateway: &Gateway) {
     .await
     .unwrap();
 }
+
+#[test]
+fn service_app_datasource_requires_one_owner_credential() {
+    use serde_json::json;
+    use webex_byova_gateway::config::DataSourceAuth;
+
+    let config = Config::load(std::path::Path::new("config/sandbox.example.yaml")).unwrap();
+    let auth = json!({
+        "type": "service_app",
+        "app_id_env": "APP_ID",
+        "client_id_env": "APP_CLIENT_ID",
+        "client_secret_env": "APP_CLIENT_SECRET",
+        "org_id_env": "ORG_ID",
+        "owner_oauth": {
+            "client_id_env": "OWNER_CLIENT_ID",
+            "client_secret_env": "OWNER_CLIENT_SECRET",
+            "refresh_token_env": "OWNER_REFRESH_TOKEN"
+        }
+    });
+    let check = |owner: serde_json::Value| {
+        let mut config = config.clone();
+        let auth: DataSourceAuth = serde_json::from_value(owner).unwrap();
+        config.grpc.as_mut().unwrap().datasource = Some(webex_byova_gateway::config::DataSource {
+            id_env: Some("DATASOURCE_ID".into()),
+            auth,
+        });
+        config.validate()
+    };
+    assert!(check(auth.clone()).is_ok());
+    let mut both = auth.clone();
+    both["owner_token_env"] = "OWNER_TOKEN".into();
+    assert!(check(both).is_err());
+    let mut neither = auth;
+    neither.as_object_mut().unwrap().remove("owner_oauth");
+    assert!(check(neither).is_err());
+}

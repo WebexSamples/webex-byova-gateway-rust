@@ -9,7 +9,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::{
     auth::{http_client, read_limited},
-    config::{DataSourceAuth, JwtConfig, Listener},
+    config::{DataSourceAuth, JwtConfig, Listener, RefreshConfig},
 };
 
 const API: &str = "https://webexapis.com/v1/dataSources";
@@ -31,32 +31,37 @@ pub async fn start(listener: &Listener, shutdown: CancellationToken) -> Result<(
             client_secret_env,
             refresh_token_env,
             refresh_token_file,
-        } => {
-            let refresh = match refresh_token_file {
-                Some(path) if path.exists() => std::fs::read_to_string(path)?.trim().to_owned(),
-                _ => env(refresh_token_env)?,
-            };
-            ensure!(!refresh.is_empty(), "missing Webex refresh token");
-            Credential::Refresh {
-                id: env(client_id_env)?,
-                secret: env(client_secret_env)?,
-                refresh,
-                file: refresh_token_file.clone(),
-            }
-        }
+        } => Credential::Refresh(RefreshCredential::load(&RefreshConfig {
+            client_id_env: client_id_env.clone(),
+            client_secret_env: client_secret_env.clone(),
+            refresh_token_env: refresh_token_env.clone(),
+            refresh_token_file: refresh_token_file.clone(),
+        })?),
         DataSourceAuth::ServiceApp {
             app_id_env,
             client_id_env,
             client_secret_env,
             org_id_env,
             owner_token_env,
-        } => Credential::ServiceApp {
-            app_id: env(app_id_env)?,
-            id: env(client_id_env)?,
-            secret: env(client_secret_env)?,
-            org: env(org_id_env)?,
-            owner: env(owner_token_env)?,
-        },
+            owner_oauth,
+        } => {
+            let owner = match (owner_token_env.as_ref(), owner_oauth.as_ref()) {
+                (Some(name), None) => Owner::Static(env(name)?),
+                (None, Some(config)) => Owner::Refresh(RefreshCredential::load(config)?),
+                _ => {
+                    return Err(anyhow!(
+                        "configure exactly one Service App owner credential"
+                    ));
+                }
+            };
+            Credential::ServiceApp {
+                app_id: env(app_id_env)?,
+                id: env(client_id_env)?,
+                secret: env(client_secret_env)?,
+                org: env(org_id_env)?,
+                owner,
+            }
+        }
     };
     let mut manager = Manager {
         http,
@@ -104,19 +109,73 @@ struct Manager {
 
 enum Credential {
     Static(String),
-    Refresh {
-        id: String,
-        secret: String,
-        refresh: String,
-        file: Option<std::path::PathBuf>,
-    },
+    Refresh(RefreshCredential),
     ServiceApp {
         app_id: String,
         id: String,
         secret: String,
         org: String,
-        owner: String,
+        owner: Owner,
     },
+}
+
+enum Owner {
+    Static(String),
+    Refresh(RefreshCredential),
+}
+
+struct RefreshCredential {
+    id: String,
+    secret: String,
+    refresh: String,
+    file: Option<std::path::PathBuf>,
+}
+
+impl RefreshCredential {
+    fn load(config: &RefreshConfig) -> Result<Self> {
+        let refresh = match &config.refresh_token_file {
+            Some(path) if path.exists() => std::fs::read_to_string(path)?.trim().to_owned(),
+            _ => env(&config.refresh_token_env)?,
+        };
+        ensure!(!refresh.is_empty(), "missing Webex refresh token");
+        Ok(Self {
+            id: env(&config.client_id_env)?,
+            secret: env(&config.client_secret_env)?,
+            refresh,
+            file: config.refresh_token_file.clone(),
+        })
+    }
+
+    async fn exchange(&mut self, http: &reqwest::Client) -> Result<OAuth> {
+        let response = oauth_response(http.post("https://webexapis.com/v1/access_token").form(&[
+            ("grant_type", "refresh_token"),
+            ("client_id", self.id.as_str()),
+            ("client_secret", self.secret.as_str()),
+            ("refresh_token", self.refresh.as_str()),
+        ]))
+        .await?;
+        if let Some(new) = response
+            .refresh_token
+            .as_ref()
+            .filter(|value| !value.is_empty() && *value != &self.refresh)
+        {
+            self.refresh.clone_from(new);
+            if let Some(file) = &self.file {
+                persist_token(file, &self.refresh)?;
+            }
+        }
+        Ok(response)
+    }
+}
+
+async fn oauth_response(request: reqwest::RequestBuilder) -> Result<OAuth> {
+    let response = request.send().await?.error_for_status()?;
+    let response: OAuth = serde_json::from_slice(&read_limited(response, 65536).await?)?;
+    ensure!(
+        !response.access_token.is_empty(),
+        "Webex response lacked an access token"
+    );
+    Ok(response)
 }
 
 #[derive(Deserialize)]
@@ -141,21 +200,8 @@ impl Manager {
             .as_ref()
             .is_none_or(|(_, expiry)| *expiry <= tokio::time::Instant::now())
         {
-            let request = match &self.credentials {
-                Credential::Refresh {
-                    id,
-                    secret,
-                    refresh,
-                    ..
-                } => self
-                    .http
-                    .post("https://webexapis.com/v1/access_token")
-                    .form(&[
-                        ("grant_type", "refresh_token"),
-                        ("client_id", id.as_str()),
-                        ("client_secret", secret.as_str()),
-                        ("refresh_token", refresh.as_str()),
-                    ]),
+            let response = match &mut self.credentials {
+                Credential::Refresh(credentials) => credentials.exchange(&self.http).await?,
                 Credential::ServiceApp {
                     app_id,
                     id,
@@ -163,33 +209,24 @@ impl Manager {
                     org,
                     owner,
                 } => {
+                    let owner_token = match owner {
+                        Owner::Static(token) => token.clone(),
+                        Owner::Refresh(credentials) => {
+                            credentials.exchange(&self.http).await?.access_token
+                        }
+                    };
                     let mut url = Url::parse("https://webexapis.com/v1/applications")?;
                     url.path_segments_mut()
                         .map_err(|_| anyhow!("invalid Service App URL"))?
                         .push(app_id)
                         .push("token");
-                    self.http.post(url).bearer_auth(owner).json(&json!({
+                    oauth_response(self.http.post(url).bearer_auth(owner_token).json(&json!({
                         "clientId": id, "clientSecret": secret, "targetOrgId": org,
-                    }))
+                    })))
+                    .await?
                 }
                 Credential::Static(_) => unreachable!("handled above"),
             };
-            let response = request.send().await?.error_for_status()?;
-            let response: OAuth = serde_json::from_slice(&read_limited(response, 65536).await?)?;
-            ensure!(
-                !response.access_token.is_empty(),
-                "Webex response lacked an access token"
-            );
-            if let Credential::Refresh { refresh, file, .. } = &mut self.credentials
-                && let Some(new) = response
-                    .refresh_token
-                    .filter(|value| !value.is_empty() && value != refresh)
-            {
-                *refresh = new;
-                if let Some(file) = file {
-                    persist_token(file, refresh)?;
-                }
-            }
             let validity = response.expires_in.saturating_sub(60).clamp(1, 86400);
             self.access = Some((
                 response.access_token,
