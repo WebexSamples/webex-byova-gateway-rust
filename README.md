@@ -1,6 +1,6 @@
 # Webex BYOVA Gateway in Rust
 
-This reference gateway connects Webex Contact Center Bring Your Own Virtual Agent (BYOVA) calls to Local Audio, Google CES, and Amazon Lex V2. The wire baseline is [Python gateway revision `69b550d`](https://github.com/webex/webex-byova-gateway-python/commit/69b550dc7f397f92f07a3f7ccbd2d22d5fc45f83). The Rust binary has no Python or Torch runtime dependency.
+This sample gateway connects Webex Contact Center Bring Your Own Virtual Agent (BYOVA) calls to local audio, Google Gemini Enterprise for Customer Experience (GECX), and Amazon Lex V2. It serves Webex gRPC and WebSocket clients from one Rust executable. [Python gateway baseline](https://github.com/webex/webex-byova-gateway-python/commit/69b550dc7f397f92f07a3f7ccbd2d22d5fc45f83)
 
 ## Run locally
 
@@ -15,6 +15,14 @@ cargo run --release --locked -- config/local.yaml
 The local profile binds gRPC at `127.0.0.1:50051` and WebSocket at `127.0.0.1:8765`. Discover the Local Playback agent, start a session, and send DTMF `5` for a transfer or `6` to end the call. The integration tests exercise both wire transports with the bundled prompts. The gRPC tests also cover the WxCC half-close between turns and the configurable no-input timer.
 
 From another terminal, run `curl -fsS http://127.0.0.1:8080/api/status` to read active sessions, total sessions started, and failures. For a different profile, pass its YAML path or set `GATEWAY_CONFIG`. Run `webex-byova-gateway --check-config PATH` to validate the file without starting listeners or contacting providers.
+
+List the local virtual agent with `grpcurl`.
+
+```sh
+grpcurl -plaintext -import-path proto -proto voicevirtualagent.proto \
+  -d '{"customer_org_id":"local","is_default_virtual_agent_enabled":true}' \
+  127.0.0.1:50051 com.cisco.wcc.ccai.media.v1.VoiceVirtualAgent/ListVirtualAgents
+```
 
 ## Configure agents
 
@@ -43,13 +51,15 @@ Choose `linux/amd64` for an x86_64 host. The image runs as UID `10001`, with the
 
 For an AWS Application Load Balancer, use a gRPC target group for port `50051`, with `/grpc.health.v1.Health/Check` and gRPC status `0`. Use an HTTP/1.1 target group for port `8765`, with `/health`. Start with one gateway target so gRPC continuation RPCs can find their in-memory session. Set the load balancer idle timeout to cover your expected call pauses. [AWS target group health checks](https://docs.aws.amazon.com/elasticloadbalancing/latest/application/target-group-health-checks.html)
 
-Use a separate sandbox datasource and Service App for each transport. Set the JWT origin, schema, audience, and subject from each registration. The WebSocket datasource URL is the WSS origin. The path `/v1/va` belongs to the WebSocket request. The example leaves datasource management off. To let the gateway manage or renew a registration, add `datasource.id_env` and `datasource.auth` under the listener. Use a single manager per datasource. With `oauth_refresh`, mount a writable secret directory and set `refresh_token_file` if the refresh token must survive rotation and restarts. Service App token exchange accepts a static owner token through `owner_token_env` or refresh credentials through `owner_oauth`. [Webex Data Sources API](https://developer.webex.com/admin/docs/api/v1/data-sources)
+Use a separate sandbox datasource and Webex Service App for each transport. Set the JWT origin, schema, audience, and subject from each registration. The WebSocket datasource URL uses the WSS origin. The WebSocket request uses the path `/v1/va`. Keep the loopback development profile local. [Webex Data Sources API](https://developer.webex.com/admin/docs/api/v1/data-sources)
 
-In the sandbox, compare the same WxCC flow on Python and Rust. Check discovery, the welcome prompt, voice turns and barge-in, no input, DTMF, transfer routing and summary, and hangup. Record first-audio and turn latency plus idle and peak process RSS at the same concurrency. Include each provider and transport that will serve callers.
+To let the gateway manage and renew a registration, configure `datasource.id_env` and `datasource.auth` under the listener. Run one manager per datasource. With `oauth_refresh`, mount a writable secret directory and set `refresh_token_file` to persist refresh token rotation. Service App token exchange accepts an owner token through `owner_token_env` or refresh credentials through `owner_oauth`.
 
-## Local comparison
+## What changed from Python
 
-The Apple Silicon benchmark used three fresh processes per implementation. Each process ran both listeners with Local Audio, served eight concurrent WebSocket welcomes, and completed eight DTMF transfers. Process RSS was sampled after discovery and again with all eight sessions open. First prompt latency measures the interval from sending SESSION_START to receiving the first audio frame.
+The Rust runtime removes the Python and Torch runtime dependencies. The gateway uses typed configuration and bounded audio queues. The two Webex transports share the same call state and provider code.
+
+The initial Apple Silicon comparison used three fresh processes per implementation. Each process ran both listeners with Local Audio, delivered eight concurrent WebSocket welcome prompts, and completed eight DTMF transfers. Resident set size measures process memory. First prompt latency spans the session-start request and the first audio frame.
 
 | Metric | Python | Rust release |
 | --- | ---: | ---: |
@@ -57,7 +67,7 @@ The Apple Silicon benchmark used three fresh processes per implementation. Each 
 | RSS with eight open sessions | 87.8 MiB | 13.1 MiB |
 | Median first prompt latency | 223.5 ms | 2.7 ms |
 
-The memory comparison covers the original Local Audio build without caller speech. At the time of that benchmark Rust had about 3,950 handwritten runtime lines including its protobuf build script. The Python baseline had about 17,540 in `main.py` and `src/`. Those counts include different operator tooling.
+The Local Audio benchmark covers the initial Rust build without caller speech. The provider-parity build has about 5,100 tracked Rust lines in `src/` and `build.rs`, including inline tests. The Python baseline has about 17,500 tracked Python lines in `main.py` and `src/`, excluding generated stubs and the separate test suite. The counts represent different operator tooling.
 
 ## Validation scope
 
@@ -67,4 +77,12 @@ The live Lex integration test sends spoken WAV fixtures through the gateway's gR
 cargo test --locked --test gateway lex_live_voice_and_handoff -- --ignored
 ```
 
-Offline GECX tests cover audio chunk sizing, PCM endpoint silence, leading audio, and delayed handoff. Live Google CES and end-to-end WxCC calls using these provider changes remain unverified.
+Sandbox calls through Webex Contact Center exercised Lex prompts and reprompts. Rust returned `AlreadyExists` on an overlapping gRPC stream after each tested reply. The gateway permits one active gRPC stream per call. Slot progression needs further validation.
+
+Offline GECX tests cover audio chunk sizing, PCM endpoint silence, leading audio, and delayed handoff. Live GECX behavior remains unverified.
+
+## Feedback and license
+
+Use GitHub Issues for sample bugs and include the gateway revision, transport, provider, and reproduction steps. Remove credentials, caller audio, and customer information from public reports. Report suspected security vulnerabilities privately through [Cisco PSIRT](https://sec.cloudapps.cisco.com/security/center/resources/security_vulnerability_policy.html).
+
+See [LICENSE](LICENSE) for the terms that apply to this functional sample.

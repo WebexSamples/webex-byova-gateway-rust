@@ -3,6 +3,8 @@ name = "webex-byova-gateway"
 version = "0.1.0"
 edition = "2024"
 rust-version = "1.94.1"
+description = "Sample Rust gateway for Webex Contact Center Bring Your Own Virtual Agent"
+license-file = "LICENSE"
 publish = false
 
 [dependencies]
