@@ -1,0 +1,54 @@
+[package]
+name = "webex-byova-gateway"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.94.1"
+publish = false
+
+[dependencies]
+anyhow = "1"
+aws-config = { version = "1", default-features = false, features = ["default-https-client", "rt-tokio", "credentials-process"] }
+aws-sdk-lexruntimev2 = "1"
+axum = { version = "0.8", features = ["ws"] }
+axum-server = { version = "0.9", features = ["tls-rustls"] }
+base64 = "0.22"
+bytes = "1"
+flate2 = "1"
+futures-util = { version = "0.3", features = ["sink"] }
+tokio-tungstenite = { version = "0.29", features = ["rustls-tls-webpki-roots"] }
+gcp_auth = "0.13"
+googleapis-tonic-google-cloud-ces-v1 = { version = "0.5", default-features = false, features = ["hash-map", "bytes"] }
+hound = "3.5"
+jsonwebtoken = { version = "10", default-features = false, features = ["aws_lc_rs"] }
+prost = "0.14"
+prost-types = "0.14"
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+serde-saphyr = { version = "3", default-features = false, features = ["deserialize"] }
+silero-vad-pure = { version = "0.1.1", default-features = false }
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "signal", "sync", "time", "net", "fs"] }
+tokio-stream = { version = "0.1", features = ["net"] }
+time = { version = "0.3", features = ["formatting", "parsing", "serde"] }
+tokio-util = { version = "0.7", features = ["rt"] }
+tonic = { version = "0.14", features = ["tls-webpki-roots", "tls-aws-lc"] }
+tonic-health = "0.14"
+tonic-prost = "0.14"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
+uuid = { version = "1", features = ["v4"] }
+
+[build-dependencies]
+protoc-bin-vendored = "3"
+tonic-prost-build = "0.14"
+
+
+[profile.dev]
+debug = 0
+incremental = false
+
+[profile.release]
+strip = true
+lto = "thin"
+codegen-units = 1

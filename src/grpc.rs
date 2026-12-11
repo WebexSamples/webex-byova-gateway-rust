@@ -1,0 +1,208 @@
+use std::{pin::Pin, time::Duration};
+
+use tokio::sync::mpsc;
+use tokio_stream::{Stream, wrappers::ReceiverStream};
+use tonic::{Request, Response, Status, Streaming};
+
+use crate::{
+    auth::Auth,
+    config::Transport,
+    proto::{
+        ListVaRequest, ListVaResponse, VoiceVaRequest, VoiceVaResponse,
+        event_input::EventType as InputEvent, output_event::EventType,
+        voice_va_request::VoiceVaInputType as Input, voice_va_response::ResponseType,
+        voice_virtual_agent_server::VoiceVirtualAgent,
+    },
+    session::{Gateway, is_start, is_terminal, valid_id},
+};
+
+#[derive(Clone)]
+pub struct Service {
+    pub gateway: Gateway,
+    pub auth: Auth,
+}
+
+impl Service {
+    async fn authorize<T>(&self, request: &Request<T>) -> Result<(), Status> {
+        let header = request
+            .metadata()
+            .get("authorization")
+            .and_then(|header| header.to_str().ok());
+        self.auth
+            .authorize(
+                header,
+                request
+                    .remote_addr()
+                    .is_some_and(|addr| addr.ip().is_loopback()),
+            )
+            .await
+    }
+}
+
+#[tonic::async_trait]
+impl VoiceVirtualAgent for Service {
+    type ProcessCallerInputStream =
+        Pin<Box<dyn Stream<Item = Result<VoiceVaResponse, Status>> + Send>>;
+
+    async fn list_virtual_agents(
+        &self,
+        request: Request<ListVaRequest>,
+    ) -> Result<Response<ListVaResponse>, Status> {
+        self.authorize(&request).await?;
+        if !valid_id(&request.get_ref().customer_org_id) {
+            return Err(Status::invalid_argument("customer_org_id is required"));
+        }
+        let mut agents = self.gateway.list(Transport::Grpc);
+        if !request.get_ref().is_default_virtual_agent_enabled {
+            agents.iter_mut().for_each(|agent| agent.is_default = false);
+        }
+        Ok(Response::new(ListVaResponse {
+            virtual_agents: agents,
+        }))
+    }
+
+    async fn process_caller_input(
+        &self,
+        request: Request<Streaming<VoiceVaRequest>>,
+    ) -> Result<Response<Self::ProcessCallerInputStream>, Status> {
+        self.authorize(&request).await?;
+        let gateway = self.gateway.clone();
+        let mut incoming = request.into_inner();
+        let (output, responses) = mpsc::channel(4);
+        tokio::spawn(async move {
+            if let Err(error) = relay(gateway, &mut incoming, &output).await {
+                let _ = tokio::time::timeout(Duration::from_secs(2), output.send(Err(error))).await;
+            }
+        });
+        Ok(Response::new(Box::pin(ReceiverStream::new(responses))))
+    }
+}
+
+async fn relay(
+    gateway: Gateway,
+    incoming: &mut Streaming<VoiceVaRequest>,
+    output: &mpsc::Sender<Result<VoiceVaResponse, Status>>,
+) -> Result<(), Status> {
+    let shutdown = gateway.shutdown();
+    let first = tokio::select! {
+        _ = shutdown.cancelled() => return Ok(()),
+        _ = output.closed() => return Ok(()),
+        message = tokio::time::timeout(Duration::from_secs(10), incoming.message()) =>
+            message.map_err(|_| Status::deadline_exceeded("first request timed out"))??,
+    };
+    let Some(mut first) = first else {
+        return Ok(());
+    };
+    let mut attachment = gateway.attach(&first, Transport::Grpc)?;
+    let mut pending = first.voice_va_input_type.take();
+    let input = attachment.input.clone();
+    let mut half_closed = false;
+    let mut awaiting_turn_result = false;
+    let mut deadline = Box::pin(tokio::time::sleep(Duration::ZERO));
+    loop {
+        tokio::select! {
+            _ = shutdown.cancelled() => return Ok(()),
+            _ = output.closed() => return Ok(()),
+            _ = &mut deadline, if half_closed => {
+                if awaiting_turn_result {
+                    return Err(Status::deadline_exceeded("provider did not finish the turn"));
+                }
+                attachment.preserve();
+                return Ok(());
+            }
+            request = incoming.message(), if !half_closed && pending.is_none() => match request? {
+                Some(mut request) => {
+                    attachment.validate(&request)?;
+                    if is_start(&request) { return Err(Status::failed_precondition("duplicate session start")); }
+                    pending = request.voice_va_input_type.take();
+                }
+                None => {
+                    half_closed = true;
+                    reset(&mut deadline, awaiting_turn_result);
+                }
+            },
+            permit = input.reserve(), if pending.is_some() && !input.is_closed() => {
+                if let Ok(permit) = permit {
+                    let item = pending.take().expect("pending stream input");
+                    awaiting_turn_result |= expects_result(&item);
+                    permit.send(item);
+                } else {
+                    pending = None;
+                }
+            }
+            response = attachment.output.recv() => {
+                let Some(response) = response else { return Ok(()); };
+                let terminal = is_terminal(&response);
+                if response.response_type() == ResponseType::Final {
+                    awaiting_turn_result = false;
+                } else if response.response_type() == ResponseType::Chunk
+                    || response.output_events.iter().any(|event| event.event_type() == EventType::EndOfInput) {
+                    awaiting_turn_result = true;
+                }
+                if half_closed { reset(&mut deadline, awaiting_turn_result); }
+                tokio::time::timeout(Duration::from_secs(3), output.send(Ok(response))).await
+                    .map_err(|_| Status::resource_exhausted("response stream backpressure"))?
+                    .map_err(|_| Status::cancelled("response stream closed"))?;
+                if terminal { return Ok(()); }
+            }
+        }
+    }
+}
+
+fn expects_result(input: &Input) -> bool {
+    match input {
+        Input::AudioInput(_) => false,
+        Input::DtmfInput(_) => true,
+        Input::EventInput(event) => matches!(
+            event.event_type(),
+            InputEvent::SessionStart
+                | InputEvent::SessionEnd
+                | InputEvent::NoInput
+                | InputEvent::CustomEvent
+        ),
+    }
+}
+
+fn reset(deadline: &mut Pin<Box<tokio::time::Sleep>>, awaiting_turn_result: bool) {
+    let duration = if awaiting_turn_result {
+        Duration::from_secs(35)
+    } else {
+        Duration::from_millis(500)
+    };
+    deadline
+        .as_mut()
+        .reset(tokio::time::Instant::now() + duration);
+}
+
+pub struct Health(pub Gateway);
+
+#[tonic::async_trait]
+impl tonic_health::pb::health_server::Health for Health {
+    type WatchStream = ReceiverStream<Result<tonic_health::pb::HealthCheckResponse, Status>>;
+
+    async fn check(
+        &self,
+        request: Request<tonic_health::pb::HealthCheckRequest>,
+    ) -> Result<Response<tonic_health::pb::HealthCheckResponse>, Status> {
+        use tonic_health::pb::health_check_response::ServingStatus;
+        match request.get_ref().service.as_str() {
+            "" | "com.cisco.wcc.ccai.media.v1.VoiceVirtualAgent" => {}
+            _ => return Err(Status::not_found("unknown service")),
+        }
+        let status = if self.0.shutdown().is_cancelled() {
+            ServingStatus::NotServing
+        } else {
+            ServingStatus::Serving
+        };
+        Ok(Response::new(tonic_health::pb::HealthCheckResponse {
+            status: status as i32,
+        }))
+    }
+
+    async fn watch(
+        &self,
+        _request: Request<tonic_health::pb::HealthCheckRequest>,
+    ) -> Result<Response<Self::WatchStream>, Status> {
+        Err(Status::unimplemented("use unary health Check"))
+    }
+}

@@ -1,0 +1,18 @@
+grpc:
+  listen: 127.0.0.1:50051
+  allow_unauthenticated_loopback: true
+
+websocket:
+  listen: 127.0.0.1:8765
+  allow_unauthenticated_loopback: true
+
+status_listen: 127.0.0.1:8080
+no_input_timeout_msec: 5000
+
+agents:
+  - id: "Local Audio: Local Playback"
+    name: Local Playback
+    default: true
+    provider:
+      type: local
+      audio_directory: audio

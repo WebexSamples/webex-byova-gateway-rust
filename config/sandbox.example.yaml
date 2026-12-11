@@ -1,0 +1,60 @@
+# Put the backend listeners in a private subnet/security group.
+# The ALB terminates TLS and forwards gRPC over HTTP/2 and WebSockets over HTTP/1.1.
+grpc:
+  listen: 0.0.0.0:50051
+  jwt:
+    datasource_url: https://grpc.sandbox.example.com
+    schema_id: 5397013b-7920-4ffc-807c-e8a3e0a18f43
+    audience: BYOVAGateway
+    subject: callAudioData
+  # Enable only for a Rust sandbox datasource. The status endpoint and
+  # listener work with an externally managed registration without this block.
+  # datasource:
+  #   id_env: RUST_BYOVA_GRPC_DATASOURCE_ID
+  #   auth:
+  #     type: oauth_refresh
+  #     client_id_env: RUST_BYOVA_GRPC_CLIENT_ID
+  #     client_secret_env: RUST_BYOVA_GRPC_CLIENT_SECRET
+  #     refresh_token_env: RUST_BYOVA_GRPC_REFRESH_TOKEN
+  #     refresh_token_file: /run/byova-secrets/grpc-refresh-token
+
+websocket:
+  listen: 0.0.0.0:8765
+  jwt:
+    datasource_url: wss://ws.sandbox.example.com
+    schema_id: a38a10b7-43e4-4676-a076-a7d6dce9387d
+    audience: BYOVAGateway
+    subject: callAudioData
+
+status_listen: 127.0.0.1:8080
+no_input_timeout_msec: 5000
+max_sessions: 128
+
+agents:
+  - id: "Local Audio: Local Playback"
+    name: Local Playback
+    default: true
+    provider:
+      type: local
+      audio_directory: audio
+  # Add the sandbox providers with their own IDs. Supply Google ADC with a
+  # supported credential file or a configured cloud identity. Supply Lex IAM via the
+  # AWS credential chain.
+  #
+  # - id: "GECX: Sandbox"
+  #   name: GECX Sandbox
+  #   provider:
+  #     type: gecx
+  #     app: projects/PROJECT/locations/us/apps/APP
+  #     deployment: DEPLOYMENT
+  #     output_linear24k: true
+  #
+  # - id: "AWS Lex: Sandbox"
+  #   name: Lex Sandbox
+  #   provider:
+  #     type: lex
+  #     region: us-west-2
+  #     bot_id: BOT
+  #     alias_id: ALIAS
+  #     locale: en_US
+  #     transfer_intents: [TransferToAgent]

@@ -1,0 +1,14 @@
+**
+!Cargo.toml
+!Cargo.lock
+!build.rs
+!src/
+!src/**
+!proto/
+!proto/*.proto
+!LICENSE
+!audio/
+!audio/welcome.wav
+!audio/transferring.wav
+!audio/goodbye.wav
+!audio/test-no-input.wav

@@ -1,0 +1,398 @@
+use std::{collections::HashMap, net::SocketAddr, sync::Arc, time::Duration};
+
+use futures_util::{SinkExt, StreamExt};
+use serde_json::{Value, json};
+use tokio::{net::TcpListener, sync::mpsc};
+use tokio_stream::wrappers::{ReceiverStream, TcpListenerStream};
+use tokio_tungstenite::{connect_async, tungstenite::Message};
+use tokio_util::sync::CancellationToken;
+use tonic::transport::{Channel, Server};
+use webex_byova_gateway::{
+    auth::{Auth, KeyCache},
+    config::{Config, Transport},
+    grpc,
+    proto::{
+        DtmfInputs, EventInput, ListVaRequest, VoiceVaRequest, VoiceVaResponse,
+        event_input::EventType as InputEvent, output_event::EventType,
+        voice_va_request::VoiceVaInputType, voice_va_response::ResponseType,
+        voice_virtual_agent_client::VoiceVirtualAgentClient,
+        voice_virtual_agent_server::VoiceVirtualAgentServer,
+    },
+    session::Gateway,
+    websocket,
+};
+
+#[tokio::test]
+async fn grpc_list_half_close_no_input_and_transfer() {
+    let (mut client, health, _, gateway) = start().await;
+    let health = health.clone();
+    let check = tonic_health::pb::health_client::HealthClient::new(health)
+        .check(tonic_health::pb::HealthCheckRequest {
+            service: String::new(),
+        })
+        .await
+        .unwrap();
+    assert_eq!(check.into_inner().status, 1);
+    let list = client
+        .list_virtual_agents(ListVaRequest {
+            customer_org_id: "org".into(),
+            is_default_virtual_agent_enabled: true,
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(list.virtual_agents.len(), 1);
+    assert!(list.virtual_agents[0].is_default);
+
+    let mut response = client
+        .process_caller_input(tokio_stream::iter([event(InputEvent::SessionStart)]))
+        .await
+        .unwrap()
+        .into_inner();
+    let greeting = recv_grpc(&mut response).await;
+    assert!(greeting.prompts[0].audio_content.starts_with(b"RIFF"));
+    assert_eq!(
+        greeting
+            .input_handling_config
+            .unwrap()
+            .speech_timers
+            .unwrap()
+            .no_input_timeout_msec,
+        5000
+    );
+    assert!(response.message().await.unwrap().is_none());
+    assert_eq!(gateway.status()["active_sessions"], 1);
+
+    let mut response = client
+        .process_caller_input(tokio_stream::iter([event(InputEvent::NoInput)]))
+        .await
+        .unwrap()
+        .into_inner();
+    let prompt = recv_grpc(&mut response).await;
+    assert!(prompt.prompts[0].text.contains("did not hear"));
+    assert!(response.message().await.unwrap().is_none());
+
+    let mut dtmf = event(InputEvent::CustomEvent);
+    dtmf.voice_va_input_type = Some(VoiceVaInputType::DtmfInput(DtmfInputs {
+        dtmf_events: vec![5],
+    }));
+    let mut response = client
+        .process_caller_input(tokio_stream::iter([dtmf]))
+        .await
+        .unwrap()
+        .into_inner();
+    let transfer = recv_grpc(&mut response).await;
+    assert_eq!(
+        transfer.output_events[0].event_type(),
+        EventType::TransferToAgent
+    );
+    assert!(transfer.prompts[0].audio_content.starts_with(b"RIFF"));
+    assert_eq!(
+        transfer
+            .input_handling_config
+            .unwrap()
+            .speech_timers
+            .unwrap()
+            .no_input_timeout_msec,
+        0
+    );
+    assert!(response.message().await.unwrap().is_none());
+    idle(&gateway).await;
+}
+
+#[tokio::test]
+async fn grpc_concurrent_stream_rejection_failed_stream_cleanup_and_session_capacity() {
+    let (mut client, _, _, gateway) = start().await;
+    let (tx, rx) = mpsc::channel(1);
+    tx.send(event(InputEvent::SessionStart)).await.unwrap();
+    let mut active = client
+        .process_caller_input(ReceiverStream::new(rx))
+        .await
+        .unwrap()
+        .into_inner();
+    assert!(recv_grpc(&mut active).await.prompts.len() == 1);
+
+    let mut duplicate = client
+        .process_caller_input(tokio_stream::iter([event(InputEvent::SessionStart)]))
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(
+        duplicate.message().await.unwrap_err().code(),
+        tonic::Code::AlreadyExists
+    );
+
+    let mut second = event(InputEvent::SessionStart);
+    second.conversation_id = "another".into();
+    let mut at_capacity = client
+        .process_caller_input(tokio_stream::iter([second]))
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(
+        at_capacity.message().await.unwrap_err().code(),
+        tonic::Code::ResourceExhausted
+    );
+
+    let mut invalid = event(InputEvent::NoInput);
+    invalid.customer_org_id = "wrong-organization".into();
+    tx.send(invalid).await.unwrap();
+    let error = active.message().await.unwrap_err();
+    assert_eq!(error.code(), tonic::Code::InvalidArgument);
+    idle(&gateway).await;
+}
+
+#[tokio::test]
+async fn websocket_discovery_chunks_ping_transfer_and_peer_close() {
+    let (_, _, addr, gateway) = start().await;
+    let (mut discovery, _) = connect_async(format!("ws://{addr}/v1/listVirtualAgents"))
+        .await
+        .unwrap();
+    discovery
+        .send(Message::Text(
+            json!({"customer_org_id": "org", "unknown": true})
+                .to_string()
+                .into(),
+        ))
+        .await
+        .unwrap();
+    let agents: Value = read_ws(&mut discovery).await;
+    assert_eq!(
+        agents["virtual_agents"][0]["id"],
+        "Local Audio: Local Playback"
+    );
+    discovery.close(None).await.unwrap();
+
+    let (mut socket, _) = connect_async(format!("ws://{addr}/v1/va")).await.unwrap();
+    write_ws(
+        &mut socket,
+        frame(
+            1,
+            json!({"event_input": {"event_type": "SESSION_START",
+        "parameters": [{"key":"type","value":"fixture"}]}}),
+        ),
+    )
+    .await;
+    let mut seq = 0;
+    let mut chunks = 0;
+    loop {
+        let next = read_ws(&mut socket).await;
+        seq += 1;
+        assert_eq!(next["seq"], seq);
+        let payload = &next["payload"];
+        assert_eq!(payload["input_mode"], "INPUT_VOICE_DTMF");
+        assert_eq!(
+            payload["input_handling_config"]["dtmf_config"]["dtmf_input_length"],
+            1
+        );
+        if payload["response_type"] == "FINAL" {
+            assert_eq!(payload["prompts"][0]["audio_content_b64"], "");
+            break;
+        }
+        assert_eq!(payload["response_type"], "CHUNK");
+        assert!(
+            !payload["prompts"][0]["audio_content_b64"]
+                .as_str()
+                .unwrap()
+                .starts_with("UklGR")
+        );
+        chunks += 1;
+    }
+    assert!(chunks > 1);
+
+    write_ws(&mut socket, json!({"type":"PING", "seq":3, "ts":"2026-12-11T12:00:00Z", "conversation_id":"call", "metadata":[] })).await;
+    let pong = read_ws(&mut socket).await;
+    assert_eq!(pong["type"], "PONG");
+    assert_eq!(pong["seq"], seq + 1);
+
+    write_ws(
+        &mut socket,
+        frame(
+            4,
+            json!({"dtmf_input": {"dtmf_events": ["DTMF_DIGIT_FIVE"]}}),
+        ),
+    )
+    .await;
+    loop {
+        let next = read_ws(&mut socket).await;
+        let payload = &next["payload"];
+        if payload["response_type"] == "FINAL" {
+            assert_eq!(
+                payload["output_events"][0]["event_type"],
+                "TRANSFER_TO_AGENT"
+            );
+            assert_eq!(payload["prompts"][0]["audio_content_b64"], "");
+            break;
+        }
+    }
+    assert!(
+        tokio::time::timeout(Duration::from_millis(200), socket.next())
+            .await
+            .is_err()
+    );
+    socket.close(None).await.unwrap();
+    idle(&gateway).await;
+}
+
+#[tokio::test]
+async fn websocket_rejects_out_of_order_frames_and_releases_call() {
+    let (_, _, addr, gateway) = start().await;
+    let (mut socket, _) = connect_async(format!("ws://{addr}/v1/va")).await.unwrap();
+    write_ws(
+        &mut socket,
+        frame(1, json!({"event_input": {"event_type": "SESSION_START"}})),
+    )
+    .await;
+    while read_ws(&mut socket).await["payload"]["response_type"] != "FINAL" {}
+    write_ws(
+        &mut socket,
+        frame(1, json!({"event_input": {"event_type": "SESSION_END"}})),
+    )
+    .await;
+    let response = read_ws(&mut socket).await;
+    assert_eq!(response["type"], "ERROR");
+    assert_eq!(response["status"], 400);
+    idle(&gateway).await;
+}
+
+#[tokio::test]
+async fn jwt_required_on_sandbox_profiles() {
+    let config = Config::load(std::path::Path::new("config/sandbox.example.yaml")).unwrap();
+    let keys = Arc::new(KeyCache::new().unwrap());
+    let profile = config.grpc.as_ref().unwrap();
+    let auth = Auth::new(profile, keys);
+    assert_eq!(
+        auth.authorize(None, true).await.unwrap_err().code(),
+        tonic::Code::Unauthenticated
+    );
+    assert!(auth.authorize(Some("Bearer invalid"), false).await.is_err());
+    let mut invalid = config.clone();
+    invalid
+        .grpc
+        .as_mut()
+        .unwrap()
+        .allow_unauthenticated_loopback = true;
+    assert!(invalid.validate().is_err());
+    let mut invalid = config;
+    invalid
+        .websocket
+        .as_mut()
+        .unwrap()
+        .jwt
+        .as_mut()
+        .unwrap()
+        .schema_id = "other".into();
+    assert!(invalid.validate().is_err());
+}
+
+async fn start() -> (
+    VoiceVirtualAgentClient<Channel>,
+    Channel,
+    SocketAddr,
+    Gateway,
+) {
+    let mut config = Config::load(std::path::Path::new("config/local.yaml")).unwrap();
+    config.max_sessions = 1;
+    let shutdown = CancellationToken::new();
+    let gateway = Gateway::new(config.clone(), shutdown.clone())
+        .await
+        .unwrap();
+    let grpc = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let ws = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let grpc_addr = grpc.local_addr().unwrap();
+    let ws_addr = ws.local_addr().unwrap();
+    let keys = Arc::new(KeyCache::new().unwrap());
+    let service = grpc::Service {
+        gateway: gateway.clone(),
+        auth: Auth::new(config.grpc.as_ref().unwrap(), keys.clone()),
+    };
+    let health = tonic_health::pb::health_server::HealthServer::new(grpc::Health(gateway.clone()));
+    tokio::spawn(
+        Server::builder()
+            .add_service(health)
+            .add_service(VoiceVirtualAgentServer::new(service))
+            .serve_with_incoming(TcpListenerStream::new(grpc)),
+    );
+    let app = websocket::router(
+        gateway.clone(),
+        Auth::new(config.websocket.as_ref().unwrap(), keys),
+    );
+    tokio::spawn(async move {
+        axum::serve(ws, app.into_make_service_with_connect_info::<SocketAddr>())
+            .await
+            .unwrap();
+    });
+    let channel = Channel::from_shared(format!("http://{grpc_addr}"))
+        .unwrap()
+        .connect()
+        .await
+        .unwrap();
+    assert_eq!(gateway.list(Transport::Websocket).len(), 1);
+    (
+        VoiceVirtualAgentClient::new(channel.clone()),
+        channel,
+        ws_addr,
+        gateway,
+    )
+}
+
+fn event(event: InputEvent) -> VoiceVaRequest {
+    VoiceVaRequest {
+        conversation_id: "call".into(),
+        customer_org_id: "org".into(),
+        virtual_agent_id: String::new(),
+        allow_partial_responses: true,
+        vendor_specific_config: String::new(),
+        additional_info: HashMap::new(),
+        voice_va_input_type: Some(VoiceVaInputType::EventInput(EventInput {
+            event_type: event as i32,
+            ..Default::default()
+        })),
+    }
+}
+
+fn frame(seq: u64, payload: Value) -> Value {
+    json!({"type": "VOICE_VA_REQUEST", "seq": seq, "ts": "2026-12-11T12:00:00Z", "conversation_id": "call",
+        "payload": {"conversation_id": "call", "customer_org_id": "org", "voice_va_input_type": payload}})
+}
+
+async fn read_ws<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
+    socket: &mut tokio_tungstenite::WebSocketStream<S>,
+) -> Value {
+    let message = tokio::time::timeout(Duration::from_secs(4), socket.next())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    serde_json::from_str(&message.into_text().unwrap()).unwrap()
+}
+
+async fn write_ws<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
+    socket: &mut tokio_tungstenite::WebSocketStream<S>,
+    frame: Value,
+) {
+    socket
+        .send(Message::Text(frame.to_string().into()))
+        .await
+        .unwrap();
+}
+
+async fn recv_grpc(response: &mut tonic::Streaming<VoiceVaResponse>) -> VoiceVaResponse {
+    let value = tokio::time::timeout(Duration::from_secs(4), response.message())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert_eq!(value.response_type(), ResponseType::Final);
+    value
+}
+
+async fn idle(gateway: &Gateway) {
+    tokio::time::timeout(Duration::from_secs(4), async {
+        while gateway.status()["active_sessions"] != 0 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+}
