@@ -71,6 +71,16 @@ impl VoiceVirtualAgent for Service {
         let (output, responses) = mpsc::channel(4);
         tokio::spawn(async move {
             if let Err(error) = relay(gateway, &mut incoming, &output).await {
+                let reason = match error.message() {
+                    "conversation already has an active stream" => "active_stream",
+                    "conversation already exists" => "existing_conversation",
+                    "invalid conversation fields" => "invalid_conversation_fields",
+                    "request changed conversation identity" => "changed_conversation_identity",
+                    "invalid caller input" => "invalid_caller_input",
+                    "SESSION_START is required" => "missing_session_start",
+                    _ => "stream_error",
+                };
+                tracing::debug!(code = ?error.code(), reason, "gRPC caller stream ended with status");
                 let _ = tokio::time::timeout(Duration::from_secs(2), output.send(Err(error))).await;
             }
         });
@@ -98,6 +108,7 @@ async fn relay(
     let input = attachment.input.clone();
     let mut half_closed = false;
     let mut awaiting_turn_result = false;
+    let mut final_sent = false;
     let mut deadline = Box::pin(tokio::time::sleep(Duration::ZERO));
     loop {
         tokio::select! {
@@ -117,6 +128,10 @@ async fn relay(
                     pending = request.voice_va_input_type.take();
                 }
                 None => {
+                    if final_sent {
+                        attachment.preserve();
+                        return Ok(());
+                    }
                     half_closed = true;
                     reset(&mut deadline, awaiting_turn_result);
                 }
@@ -124,6 +139,7 @@ async fn relay(
             permit = input.reserve(), if pending.is_some() && !input.is_closed() => {
                 if let Ok(permit) = permit {
                     let item = pending.take().expect("pending stream input");
+                    final_sent = false;
                     awaiting_turn_result |= expects_result(&item);
                     permit.send(item);
                 } else {
@@ -133,7 +149,8 @@ async fn relay(
             response = attachment.output.recv() => {
                 let Some(response) = response else { return Ok(()); };
                 let terminal = is_terminal(&response);
-                if response.response_type() == ResponseType::Final {
+                final_sent = response.response_type() == ResponseType::Final;
+                if final_sent {
                     awaiting_turn_result = false;
                 } else if response.response_type() == ResponseType::Chunk
                     || response.output_events.iter().any(|event| event.event_type() == EventType::EndOfInput) {
@@ -144,6 +161,10 @@ async fn relay(
                     .map_err(|_| Status::resource_exhausted("response stream backpressure"))?
                     .map_err(|_| Status::cancelled("response stream closed"))?;
                 if terminal { return Ok(()); }
+                if half_closed && final_sent {
+                    attachment.preserve();
+                    return Ok(());
+                }
             }
         }
     }

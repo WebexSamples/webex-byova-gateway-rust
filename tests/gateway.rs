@@ -60,7 +60,13 @@ async fn grpc_list_half_close_no_input_and_transfer() {
             .no_input_timeout_msec,
         5000
     );
-    assert!(response.message().await.unwrap().is_none());
+    assert!(
+        tokio::time::timeout(Duration::from_millis(350), response.message())
+            .await
+            .expect("completed turn releases the half-closed stream promptly")
+            .unwrap()
+            .is_none()
+    );
     assert_eq!(gateway.status()["active_sessions"], 1);
 
     let mut response = client

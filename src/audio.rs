@@ -134,26 +134,20 @@ impl Resampler {
 
 pub fn wav_mulaw(audio: &[u8]) -> Bytes {
     let length = audio.len() as u32;
-    let pad = length % 2;
-    let mut wav = Vec::with_capacity(58 + audio.len() + pad as usize);
+    let mut wav = Vec::with_capacity(44 + audio.len());
+    // WxCC gRPC playback uses the fixed 44-byte G.711 WAV header.
     wav.extend(b"RIFF");
-    wav.extend((50 + length + pad).to_le_bytes());
+    wav.extend((36 + length).to_le_bytes());
     wav.extend(b"WAVEfmt ");
-    wav.extend(18_u32.to_le_bytes());
+    wav.extend(16_u32.to_le_bytes());
     wav.extend(7_u16.to_le_bytes());
     wav.extend(1_u16.to_le_bytes());
     wav.extend(RATE.to_le_bytes());
     wav.extend(RATE.to_le_bytes());
-    wav.extend([1, 0, 8, 0, 0, 0]);
-    wav.extend(b"fact");
-    wav.extend(4_u32.to_le_bytes());
-    wav.extend(length.to_le_bytes());
+    wav.extend([1, 0, 8, 0]);
     wav.extend(b"data");
     wav.extend(length.to_le_bytes());
     wav.extend(audio);
-    if pad != 0 {
-        wav.push(0);
-    }
     wav.into()
 }
 
@@ -273,8 +267,9 @@ mod tests {
         }
         let wav = wav_mulaw(&[255; 3]);
         assert_eq!(&wav[..4], b"RIFF");
-        assert_eq!(&wav[54..58], &3_u32.to_le_bytes());
-        assert_eq!(wav.len(), 62);
+        assert_eq!(&wav[36..40], b"data");
+        assert_eq!(&wav[40..44], &3_u32.to_le_bytes());
+        assert_eq!(&wav[44..], &[255; 3]);
     }
 
     #[test]
