@@ -181,85 +181,83 @@ pub fn load_prompt(path: &Path) -> Result<Bytes> {
         .collect())
 }
 
-const VAD_WINDOW: usize = 256;
+const VAD_FRAME_SAMPLES: usize = 256;
+const VAD_FRAME_MS: u32 = 16;
+const VAD_START_MS: u32 = 96;
+const VAD_MAX_SPEECH_MS: u32 = 15_000;
 
 pub struct VoiceActivity {
-    model: Option<silero_vad_pure::SileroVad>,
-    samples: [f32; VAD_WINDOW],
+    detector: Option<Box<earshot::Detector>>,
+    samples: [i16; VAD_FRAME_SAMPLES],
     offset: usize,
+    previous_sample: i16,
     threshold: f32,
-    end_samples: usize,
-    sound: usize,
-    silence: usize,
-    elapsed: usize,
+    end_ms: u32,
+    speech_ms: u32,
+    silence_ms: u32,
+    elapsed_ms: u32,
     active: bool,
 }
 
 impl VoiceActivity {
     pub fn new(threshold: f32, end_ms: u32) -> Self {
         Self {
-            model: None,
-            samples: [0.0; VAD_WINDOW],
+            detector: None,
+            samples: [0; VAD_FRAME_SAMPLES],
             offset: 0,
+            previous_sample: 0,
             threshold,
-            end_samples: end_ms as usize * 8,
-            sound: 0,
-            silence: 0,
-            elapsed: 0,
+            end_ms,
+            speech_ms: 0,
+            silence_ms: 0,
+            elapsed_ms: 0,
             active: false,
         }
     }
 
-    pub fn observe(&mut self, audio: &[i16]) -> Result<(bool, bool)> {
-        if audio.is_empty() {
-            return Ok((false, false));
-        }
-        if self.model.is_none() {
-            self.model = Some(silero_vad_pure::SileroVad::new(
-                silero_vad_pure::SampleRate::Hz8000,
-            )?);
-        }
+    pub fn observe(&mut self, audio: &[i16]) -> (bool, bool) {
         let mut started = false;
         let mut ended = false;
         for &sample in audio {
-            self.samples[self.offset] = f32::from(sample) / 32768.0;
-            self.offset += 1;
-            if self.offset < VAD_WINDOW {
+            // The detector takes 16 kHz frames. Keep 8 kHz PCM on the provider path.
+            self.samples[self.offset] = self.previous_sample.midpoint(sample);
+            self.samples[self.offset + 1] = sample;
+            self.previous_sample = sample;
+            self.offset += 2;
+            if self.offset < VAD_FRAME_SAMPLES {
                 continue;
             }
             self.offset = 0;
-            let probability = self
-                .model
-                .as_mut()
-                .expect("VAD initialized")
-                .process(&self.samples)?;
-            if probability >= self.threshold {
-                self.sound += VAD_WINDOW;
-                self.silence = 0;
+            let detector = self.detector.get_or_insert_with(|| {
+                earshot::Detector::new_boxed(earshot::DefaultPredictor::new())
+            });
+            if detector.predict_i16(&self.samples) >= self.threshold {
+                self.speech_ms += VAD_FRAME_MS;
+                self.silence_ms = 0;
             } else {
-                self.sound = 0;
-                self.silence = (self.silence + VAD_WINDOW).min(self.end_samples);
+                self.speech_ms = 0;
+                self.silence_ms = (self.silence_ms + VAD_FRAME_MS).min(self.end_ms);
             }
-            if !self.active && self.sound >= 3 * VAD_WINDOW {
+            if !self.active && self.speech_ms >= VAD_START_MS {
                 self.active = true;
                 started = true;
             }
             if self.active {
-                self.elapsed += VAD_WINDOW;
-                if self.silence >= self.end_samples || self.elapsed >= 120_000 {
+                self.elapsed_ms += VAD_FRAME_MS;
+                if self.silence_ms >= self.end_ms || self.elapsed_ms >= VAD_MAX_SPEECH_MS {
                     ended |= self.end();
                 }
             }
         }
-        Ok((started, ended))
+        (started, ended)
     }
 
     pub fn end(&mut self) -> bool {
         let active = self.active;
         self.active = false;
-        self.elapsed = 0;
-        self.sound = 0;
-        self.silence = 0;
+        self.elapsed_ms = 0;
+        self.speech_ms = 0;
+        self.silence_ms = 0;
         active
     }
 }
@@ -283,26 +281,51 @@ mod tests {
     }
 
     #[test]
-    fn silero_detects_recorded_voice_and_trailing_silence() {
+    fn detects_recorded_voice_and_trailing_silence() {
         let audio = load_prompt(Path::new("audio/welcome.wav")).unwrap();
         let mut vad = VoiceActivity::new(0.5, 1000);
         let mut started = false;
         let mut ended = false;
         for frame in audio.chunks(160) {
             let samples: Vec<_> = frame.iter().copied().map(from_mulaw).collect();
-            let (start, end) = vad.observe(&samples).unwrap();
+            let (start, end) = vad.observe(&samples);
             started |= start;
             ended |= end;
         }
         assert!(started);
         for _ in 0..65 {
-            ended |= vad.observe(&[0; 160]).unwrap().1;
+            ended |= vad.observe(&[0; 160]).1;
         }
         assert!(ended);
         let mut quiet = VoiceActivity::new(0.5, 1000);
         for _ in 0..50 {
-            assert_eq!(quiet.observe(&[0; 160]).unwrap(), (false, false));
+            assert_eq!(quiet.observe(&[0; 160]), (false, false));
         }
+    }
+
+    #[test]
+    fn detects_a_short_phone_utterance_across_frames() {
+        let greeting = load_prompt(Path::new("audio/welcome.wav")).unwrap();
+        let utterance = greeting[..5_600].iter().copied().map(from_mulaw);
+        let call: Vec<i16> = std::iter::repeat_n(0, 8_000)
+            .chain(utterance)
+            .chain(std::iter::repeat_n(0, 10_000))
+            .collect();
+
+        let mut vad = VoiceActivity::new(0.5, 1000);
+        let changes: Vec<_> = call
+            .chunks(160)
+            .enumerate()
+            .filter_map(|(frame, samples)| match vad.observe(samples) {
+                (false, false) => None,
+                change => Some((frame, change)),
+            })
+            .collect();
+        assert_eq!(changes.len(), 2);
+        assert_eq!(changes[0].1, (true, false));
+        assert!((50..85).contains(&changes[0].0));
+        assert_eq!(changes[1].1, (false, true));
+        assert!(changes[1].0 >= changes[0].0 + 50);
     }
 
     #[test]

@@ -154,7 +154,7 @@ impl Local {
                 },
                 Input::AudioInput(frame) => {
                     let samples = io.normalize(&frame)?;
-                    let (start, mut end) = io.vad.observe(&samples)?;
+                    let (start, mut end) = io.vad.observe(&samples);
                     end |= frame.is_single_utterance && io.vad.end();
                     if start {
                         io.event(EventType::StartOfInput).await?;

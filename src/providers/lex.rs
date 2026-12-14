@@ -233,7 +233,7 @@ impl Lex {
                 Input::AudioInput(_) if collecting_digits => continue,
                 Input::AudioInput(frame) => {
                     let samples = io.normalize(&frame)?;
-                    let (started, ended) = io.vad.observe(&samples)?;
+                    let (started, ended) = io.vad.observe(&samples);
                     if started {
                         active = true;
                         io.event(EventType::StartOfInput).await?;
