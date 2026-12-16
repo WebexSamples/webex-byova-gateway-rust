@@ -170,9 +170,9 @@ async fn voice(gateway: Gateway, mut socket: WebSocket) {
         Ok(attachment) => attachment,
         Err(error) => {
             let (code, status) = match error.code() {
-                tonic::Code::ResourceExhausted => ("overloaded", 503),
-                tonic::Code::AlreadyExists => ("conflict", 409),
-                tonic::Code::NotFound => ("unknown_agent", 404),
+                tonic::Code::ResourceExhausted => ("rate_limit", 503),
+                tonic::Code::AlreadyExists => ("bad_request", 409),
+                tonic::Code::NotFound => ("bad_request", 404),
                 _ => ("bad_request", 400),
             };
             reject(&mut socket, &id, 1, code, status).await;
@@ -195,8 +195,7 @@ async fn voice(gateway: Gateway, mut socket: WebSocket) {
                 match parse(&text) {
                     Ok(Frame::Ping { id: incoming, seq }) if incoming == id && seq > last_seq => {
                         last_seq = seq;
-                        server_seq += 1;
-                        if send(&mut socket, envelope("PONG", server_seq, &id)).await.is_err() { return; }
+                        if send(&mut socket, envelope("PONG", seq, &id)).await.is_err() { return; }
                     }
                     Ok(Frame::Request { id: incoming, seq, mut request })
                         if incoming == id && seq > last_seq && !is_start(&request)
@@ -231,12 +230,18 @@ async fn voice(gateway: Gateway, mut socket: WebSocket) {
                             _ = &mut peer_timeout => { close(&mut socket, 1000).await; }
                             next = read(&mut socket) => {
                                 if let Ok(Some(text)) = next {
-                                    if let Ok(Frame::Request { id: peer_id, request, .. }) = parse(&text)
-                                        && peer_id == id && matches!(request.voice_va_input_type,
-                                            Some(Input::EventInput(event)) if event.event_type() == EventType::SessionEnd) {
-                                        close(&mut socket, 1000).await;
-                                    } else {
-                                        continue;
+                                    match parse(&text) {
+                                        Ok(Frame::Ping { id: incoming, seq }) if incoming == id && seq > last_seq => {
+                                            last_seq = seq;
+                                            if send(&mut socket, envelope("PONG", seq, &id)).await.is_err() { return; }
+                                            continue;
+                                        }
+                                        Ok(Frame::Request { id: peer_id, request, .. }) if peer_id == id
+                                            && matches!(&request.voice_va_input_type,
+                                                Some(Input::EventInput(event)) if event.event_type() == EventType::SessionEnd) => {
+                                            close(&mut socket, 1000).await;
+                                        }
+                                        _ => continue,
                                     }
                                 }
                             }
@@ -540,7 +545,7 @@ fn to_proto(value: Value) -> ProtoValue {
     ProtoValue { kind: Some(kind) }
 }
 
-fn payload(response: VoiceVaResponse) -> Value {
+pub(crate) fn payload(response: VoiceVaResponse) -> Value {
     let mut data = json!({ "response_type": response.response_type().as_str_name() });
     if response.input_mode != 0 {
         data["input_mode"] = json!(response.input_mode().as_str_name());
@@ -557,7 +562,9 @@ fn payload(response: VoiceVaResponse) -> Value {
                 "termchar": dtmf.termchar().as_str_name(),
             });
         }
-        value["speech_timers"] = json!({"no_input_timeout_msec": 30_000});
+        if let Some(timers) = config.speech_timers {
+            value["speech_timers"] = json!({"no_input_timeout_msec": timers.no_input_timeout_msec});
+        }
         data["input_handling_config"] = value;
     }
     if !response.prompts.is_empty() {

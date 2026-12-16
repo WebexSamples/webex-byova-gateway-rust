@@ -3,6 +3,8 @@ use std::{net::SocketAddr, path::PathBuf};
 use anyhow::{Context, Result, ensure};
 use serde::Deserialize;
 
+use crate::proto::DtmfDigits;
+
 pub const GRPC_SCHEMA: &str = "5397013b-7920-4ffc-807c-e8a3e0a18f43";
 pub const WEBSOCKET_SCHEMA: &str = "a38a10b7-43e4-4676-a076-a7d6dce9387d";
 
@@ -37,6 +39,53 @@ pub struct Listener {
     pub allow_unauthenticated_loopback: bool,
     pub tls: Option<TlsFiles>,
     pub datasource: Option<DataSource>,
+    #[serde(default)]
+    pub input_handling: InputHandling,
+}
+
+#[derive(Clone, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct InputHandling {
+    pub no_input_timeout_msec: Option<i32>,
+    pub complete_timeout_msec: Option<i32>,
+    pub incomplete_timeout_msec: Option<i32>,
+    pub dtmf_input_length: Option<i32>,
+    pub inter_digit_timeout_msec: Option<i32>,
+    pub termchar: Option<String>,
+}
+
+impl InputHandling {
+    fn validate(&self, transport: Transport) -> Result<()> {
+        ensure!(
+            [
+                self.no_input_timeout_msec,
+                self.complete_timeout_msec,
+                self.incomplete_timeout_msec,
+                self.inter_digit_timeout_msec,
+            ]
+            .into_iter()
+            .flatten()
+            .all(|timeout| timeout >= 0),
+            "input handling timers must be nonnegative"
+        );
+        ensure!(
+            transport == Transport::Grpc
+                || (self.complete_timeout_msec.is_none() && self.incomplete_timeout_msec.is_none()),
+            "complete and incomplete speech timers are only supported on gRPC"
+        );
+        ensure!(
+            self.dtmf_input_length
+                .is_none_or(|length| (1..=64).contains(&length)),
+            "dtmf_input_length must be between 1 and 64"
+        );
+        ensure!(
+            self.termchar
+                .as_deref()
+                .is_none_or(|digit| DtmfDigits::from_str_name(digit).is_some()),
+            "invalid DTMF terminator"
+        );
+        Ok(())
+    }
 }
 
 #[derive(Clone, Deserialize)]
@@ -143,6 +192,8 @@ impl LexDiscoveryConfig {
 pub enum ProviderConfig {
     Local {
         audio_directory: PathBuf,
+        #[serde(default)]
+        echo_caller_audio: bool,
     },
     Gecx {
         app: String,
@@ -373,6 +424,7 @@ impl Config {
             ),
         ] {
             let Some(listener) = listener else { continue };
+            listener.input_handling.validate(transport)?;
             if let Some(jwt) = &listener.jwt {
                 let url =
                     reqwest::Url::parse(&jwt.datasource_url).context("invalid datasource URL")?;

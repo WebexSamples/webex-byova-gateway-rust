@@ -43,7 +43,10 @@ pub struct Agent {
 }
 
 pub(crate) enum Provider {
-    Local(Local),
+    Local {
+        prompts: Local,
+        echo_caller_audio: bool,
+    },
     Gecx(Box<gecx::Gecx>),
     Lex(lex::Lex),
 }
@@ -51,7 +54,10 @@ pub(crate) enum Provider {
 impl Agent {
     pub async fn load(config: AgentConfig, resources: &mut Resources) -> Result<Self> {
         let provider = match &config.provider {
-            ProviderConfig::Local { audio_directory } => {
+            ProviderConfig::Local {
+                audio_directory,
+                echo_caller_audio,
+            } => {
                 let local = if let Some(local) = resources.local_audio.get(audio_directory) {
                     local.clone()
                 } else {
@@ -70,7 +76,10 @@ impl Agent {
                         .insert(audio_directory.clone(), local.clone());
                     local
                 };
-                Provider::Local(local)
+                Provider::Local {
+                    prompts: local,
+                    echo_caller_audio: *echo_caller_audio,
+                }
             }
             ProviderConfig::Gecx { .. } => Provider::Gecx(Box::new(
                 gecx::Gecx::load(&config.provider, resources).await?,
@@ -84,7 +93,7 @@ impl Agent {
 impl Provider {
     pub(crate) fn name(&self) -> &'static str {
         match self {
-            Self::Local(_) => "local_audio",
+            Self::Local { .. } => "local_audio",
             Self::Gecx(_) => "gecx",
             Self::Lex(_) => "aws_lex",
         }
@@ -93,7 +102,10 @@ impl Provider {
     pub(crate) async fn run(&self, io: &mut Io, allow_partial: bool) -> Result<()> {
         validate_first(io.next().await?)?;
         match self {
-            Self::Local(local) => local.run(io).await,
+            Self::Local {
+                prompts,
+                echo_caller_audio,
+            } => prompts.run(io, *echo_caller_audio).await,
             Self::Gecx(gecx) => gecx.run(io, allow_partial).await,
             Self::Lex(lex) => lex.run(io).await,
         }
@@ -109,15 +121,30 @@ pub(crate) struct Local {
 }
 
 impl Local {
-    async fn run(&self, io: &mut Io) -> Result<()> {
+    async fn welcome(&self, io: &mut Io) -> Result<()> {
         io.prompt(
             self.welcome.clone(),
             "Welcome to the Webex voice virtual agent gateway.",
             None,
         )
-        .await?;
+        .await
+    }
+
+    async fn run(&self, io: &mut Io, echo_caller_audio: bool) -> Result<()> {
+        const PREROLL: usize = audio::RATE as usize / 5;
+        const MAX_ECHO: usize = audio::RATE as usize * 15;
+
+        self.welcome(io).await?;
+        let mut recording = Vec::new();
+        let mut speaking = false;
         loop {
-            match io.next().await? {
+            let input = io.next().await?;
+            if echo_caller_audio && !matches!(&input, Input::AudioInput(_)) {
+                recording.clear();
+                speaking = false;
+                io.vad.end();
+            }
+            match input {
                 Input::DtmfInput(input) => match digits(&input.dtmf_events).as_str() {
                     "5" => {
                         return io
@@ -150,6 +177,10 @@ impl Local {
                             .await?
                     }
                     InputEvent::StartOfDtmf => io.event(EventType::StartOfInput).await?,
+                    InputEvent::CustomEvent if event.name == "repeat_welcome" => {
+                        self.welcome(io).await?
+                    }
+                    InputEvent::CustomEvent => io.respond(Default::default()).await?,
                     _ => {}
                 },
                 Input::AudioInput(frame) => {
@@ -159,9 +190,27 @@ impl Local {
                     if start {
                         io.event(EventType::StartOfInput).await?;
                     }
+                    if echo_caller_audio {
+                        speaking |= start;
+                        let samples = if speaking {
+                            &samples[..samples.len().min(MAX_ECHO.saturating_sub(recording.len()))]
+                        } else {
+                            &samples[samples.len().saturating_sub(PREROLL)..]
+                        };
+                        recording.extend(samples.iter().copied().map(audio::to_mulaw));
+                        if !speaking && recording.len() > PREROLL {
+                            recording.drain(..recording.len() - PREROLL);
+                        }
+                    }
                     if end {
                         io.event(EventType::EndOfInput).await?;
-                        io.respond(Default::default()).await?;
+                        if echo_caller_audio {
+                            speaking = false;
+                            io.prompt(std::mem::take(&mut recording).into(), "", None)
+                                .await?;
+                        } else {
+                            io.respond(Default::default()).await?;
+                        }
                     }
                 }
             }

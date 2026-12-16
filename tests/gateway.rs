@@ -212,6 +212,10 @@ async fn websocket_discovery_chunks_ping_transfer_and_peer_close() {
             payload["input_handling_config"]["dtmf_config"]["dtmf_input_length"],
             1
         );
+        assert_eq!(
+            payload["input_handling_config"]["speech_timers"]["no_input_timeout_msec"],
+            30_000
+        );
         if payload["response_type"] == "FINAL" {
             assert_eq!(payload["prompts"][0]["audio_content_b64"], "");
             break;
@@ -227,21 +231,23 @@ async fn websocket_discovery_chunks_ping_transfer_and_peer_close() {
     }
     assert!(chunks > 1);
 
-    write_ws(&mut socket, json!({"type":"PING", "seq":3, "ts":"2026-12-11T12:00:00Z", "conversation_id":"call", "metadata":[] })).await;
+    write_ws(&mut socket, json!({"type":"PING", "seq":100, "ts":"2026-12-11T12:00:00Z", "conversation_id":"call", "metadata":[] })).await;
     let pong = read_ws(&mut socket).await;
     assert_eq!(pong["type"], "PONG");
-    assert_eq!(pong["seq"], seq + 1);
+    assert_eq!(pong["seq"], 100);
 
     write_ws(
         &mut socket,
         frame(
-            4,
+            101,
             json!({"dtmf_input": {"dtmf_events": ["DTMF_DIGIT_FIVE"]}}),
         ),
     )
     .await;
     loop {
         let next = read_ws(&mut socket).await;
+        seq += 1;
+        assert_eq!(next["seq"], seq);
         let payload = &next["payload"];
         if payload["response_type"] == "FINAL" {
             assert_eq!(
@@ -249,6 +255,10 @@ async fn websocket_discovery_chunks_ping_transfer_and_peer_close() {
                 "TRANSFER_TO_AGENT"
             );
             assert_eq!(payload["prompts"][0]["audio_content_b64"], "");
+            assert_eq!(
+                payload["input_handling_config"]["speech_timers"]["no_input_timeout_msec"],
+                0
+            );
             break;
         }
     }
@@ -257,6 +267,12 @@ async fn websocket_discovery_chunks_ping_transfer_and_peer_close() {
             .await
             .is_err()
     );
+    write_ws(
+        &mut socket,
+        json!({"type":"PING", "seq":102, "ts":"2026-12-11T12:00:00Z", "conversation_id":"call"}),
+    )
+    .await;
+    assert_eq!(read_ws(&mut socket).await["seq"], 102);
     socket.close(None).await.unwrap();
     idle(&gateway).await;
 }
@@ -279,6 +295,57 @@ async fn websocket_rejects_out_of_order_frames_and_releases_call() {
     let response = read_ws(&mut socket).await;
     assert_eq!(response["type"], "ERROR");
     assert_eq!(response["status"], 400);
+    idle(&gateway).await;
+}
+
+#[tokio::test]
+async fn websocket_advertises_input_overrides_and_handles_a_custom_event() {
+    let mut config = Config::load(std::path::Path::new("config/local.yaml")).unwrap();
+    let input = &mut config.websocket.as_mut().unwrap().input_handling;
+    input.no_input_timeout_msec = Some(7000);
+    input.dtmf_input_length = Some(3);
+    input.inter_digit_timeout_msec = Some(1500);
+    input.termchar = Some("DTMF_DIGIT_STAR".into());
+    let (_, _, addr, gateway) = start_config(config).await;
+    let (mut socket, _) = connect_async(format!("ws://{addr}/v1/va")).await.unwrap();
+    write_ws(
+        &mut socket,
+        frame(1, json!({"event_input": {"event_type": "SESSION_START"}})),
+    )
+    .await;
+
+    let greeting = read_ws(&mut socket).await;
+    assert_eq!(
+        greeting["payload"]["input_handling_config"],
+        json!({
+            "dtmf_config": {
+                "dtmf_input_length": 3,
+                "inter_digit_timeout_msec": 1500,
+                "termchar": "DTMF_DIGIT_STAR"
+            },
+            "speech_timers": {"no_input_timeout_msec": 7000}
+        })
+    );
+    while read_ws(&mut socket).await["payload"]["response_type"] != "FINAL" {}
+
+    write_ws(
+        &mut socket,
+        frame(
+            2,
+            json!({"event_input": {
+                "event_type": "CUSTOM_EVENT", "name": "repeat_welcome"
+            }}),
+        ),
+    )
+    .await;
+    let repeated = read_ws(&mut socket).await;
+    assert_eq!(repeated["payload"]["response_type"], "CHUNK");
+    assert_eq!(
+        repeated["payload"]["prompts"],
+        greeting["payload"]["prompts"]
+    );
+    while read_ws(&mut socket).await["payload"]["response_type"] != "FINAL" {}
+    socket.close(None).await.unwrap();
     idle(&gateway).await;
 }
 

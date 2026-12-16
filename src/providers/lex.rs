@@ -3,7 +3,7 @@ use std::{io::Read, time::Duration};
 use anyhow::{Context, Result, ensure};
 use aws_sdk_lexruntimev2::{Client, primitives::ByteStream};
 use base64::{Engine, engine::general_purpose::STANDARD};
-use bytes::Bytes;
+use bytes::{Bytes, BytesMut};
 use flate2::read::GzDecoder;
 use serde_json::{Value, json};
 
@@ -20,6 +20,8 @@ use crate::{
 use super::Resources;
 
 const MAX_SAMPLES: usize = 8_000 * 15;
+const MAX_RESPONSE_BYTES: usize = 16_000 * 2 * 30;
+const MIN_WEBSOCKET_AUDIO_BYTES: usize = 320;
 const TEXT: &str = "text/plain; charset=utf-8";
 const PCM: &str = "audio/l16; rate=16000; channels=1";
 
@@ -379,22 +381,26 @@ impl Lex {
             .collect::<Vec<_>>()
             .join(" ");
         let outcome = terminal_event(&state, &interpretations, &self.transfer_intents);
-        let mut pcm = Vec::new();
-        while let Some(block) = result.audio_stream.next().await {
-            let block = block?;
-            ensure!(
-                pcm.len().saturating_add(block.len()) <= 960_000,
-                "Lex audio exceeded 30 seconds"
-            );
-            pcm.extend_from_slice(&block);
-        }
-        ensure!(pcm.len().is_multiple_of(2), "Lex returned unaligned PCM");
-        let raw: Bytes = Resampler::new(16000, 8000)
-            .process(audio::linear_samples(&pcm))
-            .into_iter()
-            .map(audio::to_mulaw)
-            .collect();
         let event = outcome.as_ref().map(|outcome| outcome.event);
+        let barge_in = self.barge_in_enabled && event.is_none();
+        let websocket = io.transport == Transport::Websocket;
+        let mut audio = PromptAudio::new();
+        let mut streamed_audio = false;
+        while let Some(block) = result.audio_stream.next().await {
+            audio.push(&block?)?;
+            if websocket && audio.mulaw.len() >= MIN_WEBSOCKET_AUDIO_BYTES {
+                io.chunk(audio.mulaw.split().freeze(), barge_in).await?;
+                streamed_audio = true;
+            }
+        }
+        ensure!(audio.tail.is_none(), "Lex returned unaligned PCM");
+        if websocket && !audio.mulaw.is_empty() {
+            // A short final fragment still has to meet the Webex chunk minimum.
+            audio.mulaw.resize(MIN_WEBSOCKET_AUDIO_BYTES, 0xff);
+            io.chunk(audio.mulaw.split().freeze(), barge_in).await?;
+            streamed_audio = true;
+        }
+        let raw = audio.mulaw.freeze();
         let mut response = VoiceVaResponse::default();
         if let Some(outcome) = outcome {
             use prost_types::{Struct, Value, value::Kind};
@@ -420,7 +426,7 @@ impl Lex {
                 .collect(),
             });
         }
-        if !raw.is_empty() || !text.is_empty() || event.is_some() {
+        if !streamed_audio && (!raw.is_empty() || !text.is_empty() || event.is_some()) {
             let text = if !text.is_empty() || !raw.is_empty() {
                 text
             } else if event == Some(EventType::TransferToAgent) {
@@ -435,13 +441,58 @@ impl Lex {
                 } else {
                     audio::wav_mulaw(&raw)
                 },
-                is_barge_in_enabled: self.barge_in_enabled && event.is_none(),
+                is_barge_in_enabled: barge_in,
                 ..Default::default()
             });
         }
         tracing::debug!(terminal = event.is_some(), "received Lex turn response");
         io.respond(response).await?;
         Ok(event.is_some())
+    }
+}
+
+struct PromptAudio {
+    resampler: Resampler,
+    mulaw: BytesMut,
+    tail: Option<u8>,
+    received: usize,
+}
+
+impl PromptAudio {
+    fn new() -> Self {
+        Self {
+            resampler: Resampler::new(16_000, audio::RATE),
+            mulaw: BytesMut::new(),
+            tail: None,
+            received: 0,
+        }
+    }
+
+    fn push(&mut self, block: &[u8]) -> Result<()> {
+        if block.is_empty() {
+            return Ok(());
+        }
+        ensure!(
+            block.len() <= MAX_RESPONSE_BYTES - self.received,
+            "Lex audio exceeded 30 seconds"
+        );
+        self.received += block.len();
+        let (first_sample, block) = match self.tail.take() {
+            Some(low) => (Some(i16::from_le_bytes([low, block[0]])), &block[1..]),
+            None => (None, block),
+        };
+        let aligned = block.len() / 2 * 2;
+        self.tail = block.get(aligned).copied();
+        let samples = first_sample
+            .into_iter()
+            .chain(audio::linear_samples(&block[..aligned]));
+        self.mulaw.extend(
+            self.resampler
+                .process(samples)
+                .into_iter()
+                .map(audio::to_mulaw),
+        );
+        Ok(())
     }
 }
 
@@ -547,6 +598,32 @@ mod tests {
     use serde_json::json;
 
     use super::*;
+
+    #[test]
+    fn lex_audio_conversion_survives_odd_stream_boundaries() {
+        let pcm: Vec<_> = (0i16..3200)
+            .flat_map(|sample| (sample.wrapping_mul(71)).to_le_bytes())
+            .collect();
+        let expected: Vec<_> = Resampler::new(16_000, audio::RATE)
+            .process(audio::linear_samples(&pcm))
+            .into_iter()
+            .map(audio::to_mulaw)
+            .collect();
+
+        let mut audio = PromptAudio::new();
+        let mut streamed = Vec::new();
+        for fragment in pcm.chunks(49) {
+            audio.push(fragment).unwrap();
+            if audio.mulaw.len() >= MIN_WEBSOCKET_AUDIO_BYTES {
+                streamed.extend_from_slice(&audio.mulaw.split());
+            }
+        }
+        assert!(!streamed.is_empty());
+        streamed.extend_from_slice(&audio.mulaw);
+        assert_eq!(streamed, expected);
+        assert!(audio.tail.is_none());
+        assert!(audio.push(&vec![0; MAX_RESPONSE_BYTES]).is_err());
+    }
 
     #[test]
     fn lex_intent_state_determines_handoff_without_ending_bedrock_turns() {

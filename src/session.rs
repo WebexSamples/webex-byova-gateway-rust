@@ -18,8 +18,8 @@ use crate::{
     audio::{self, Resampler, VoiceActivity},
     config::{Config, Transport},
     proto::{
-        DtmfInputConfig, InputHandlingConfig, InputSpeechTimers, OutputEvent, Prompt, TextContent,
-        VirtualAgentInfo, VoiceVaInputMode, VoiceVaRequest, VoiceVaResponse,
+        DtmfDigits, DtmfInputConfig, InputHandlingConfig, InputSpeechTimers, OutputEvent, Prompt,
+        TextContent, VirtualAgentInfo, VoiceVaInputMode, VoiceVaRequest, VoiceVaResponse,
         event_input::EventType as InputEvent, output_event::EventType, text_content::InputContent,
         voice_va_request::VoiceVaInputType as Input, voice_va_response::ResponseType,
     },
@@ -362,12 +362,9 @@ pub(crate) struct Io {
     pub vad: VoiceActivity,
     resampler: Option<(u32, Resampler)>,
     mode: VoiceVaInputMode,
-    dtmf_length: i32,
-    dtmf_timeout: i32,
-    raw_socket_audio: bool,
+    input_handling: InputHandlingConfig,
     pub locale: String,
     pub conversation_id: String,
-    no_input: i32,
     streaming_prompt: bool,
     session_sequence: u64,
     started_at: tokio::time::Instant,
@@ -385,8 +382,37 @@ impl Io {
         conversation_id: String,
     ) -> Self {
         let lex = matches!(provider, Provider::Lex(_));
-        let long_dtmf_timeout =
-            lex || (matches!(provider, Provider::Local(_)) && transport == Transport::Websocket);
+        let long_dtmf_timeout = lex
+            || (matches!(provider, Provider::Local { .. }) && transport == Transport::Websocket);
+        let (listener, default_no_input) = match transport {
+            Transport::Grpc => (&config.grpc, config.no_input_timeout_msec),
+            Transport::Websocket => (&config.websocket, 30_000),
+        };
+        let settings = listener
+            .as_ref()
+            .map(|listener| listener.input_handling.clone())
+            .unwrap_or_default();
+        let input_handling = InputHandlingConfig {
+            dtmf_config: Some(DtmfInputConfig {
+                inter_digit_timeout_msec: settings
+                    .inter_digit_timeout_msec
+                    .unwrap_or(if long_dtmf_timeout { 5000 } else { 3000 }),
+                termchar: settings
+                    .termchar
+                    .as_deref()
+                    .and_then(DtmfDigits::from_str_name)
+                    .unwrap_or(DtmfDigits::DtmfDigitPound) as i32,
+                dtmf_input_length: settings
+                    .dtmf_input_length
+                    .unwrap_or(if lex { 10 } else { 1 }),
+            }),
+            speech_timers: Some(InputSpeechTimers {
+                max_speech_timeout_msec: 0,
+                complete_timeout_msec: settings.complete_timeout_msec.unwrap_or(5000),
+                incomplete_timeout_msec: settings.incomplete_timeout_msec.unwrap_or(0),
+                no_input_timeout_msec: settings.no_input_timeout_msec.unwrap_or(default_no_input),
+            }),
+        };
         Self {
             input,
             output,
@@ -395,16 +421,9 @@ impl Io {
             vad: VoiceActivity::new(config.speech_threshold, config.end_silence_ms),
             resampler: None,
             mode: VoiceVaInputMode::InputVoiceDtmf,
-            dtmf_length: if lex { 10 } else { 1 },
-            dtmf_timeout: if long_dtmf_timeout { 5000 } else { 3000 },
-            raw_socket_audio: transport == Transport::Websocket && !lex,
+            input_handling,
             locale: "en-US".into(),
             conversation_id,
-            no_input: if transport == Transport::Grpc {
-                config.no_input_timeout_msec
-            } else {
-                0
-            },
             streaming_prompt: false,
             session_sequence,
             started_at: tokio::time::Instant::now(),
@@ -473,19 +492,11 @@ impl Io {
             .any(|event| event.event_type() == EventType::SessionEnd);
         if !session_end {
             response.input_mode = self.mode as i32;
-            response.input_handling_config = Some(InputHandlingConfig {
-                dtmf_config: Some(DtmfInputConfig {
-                    inter_digit_timeout_msec: self.dtmf_timeout,
-                    termchar: 16,
-                    dtmf_input_length: self.dtmf_length,
-                }),
-                speech_timers: Some(InputSpeechTimers {
-                    max_speech_timeout_msec: 0,
-                    complete_timeout_msec: 5000,
-                    incomplete_timeout_msec: 0,
-                    no_input_timeout_msec: if terminal { 0 } else { self.no_input },
-                }),
-            });
+            let mut input_handling = self.input_handling;
+            if terminal && let Some(timers) = input_handling.speech_timers.as_mut() {
+                timers.no_input_timeout_msec = 0;
+            }
+            response.input_handling_config = Some(input_handling);
         }
         if response.response_type() == ResponseType::Chunk {
             self.streaming_prompt |= response
@@ -535,14 +546,19 @@ impl Io {
 
     pub async fn chunk(&mut self, raw: Bytes, barge_in: bool) -> Result<()> {
         let mut raw = raw;
-        if self.raw_socket_audio && !raw.is_empty() && raw.len() < 100 {
+        if self.transport == Transport::Websocket && !raw.is_empty() && raw.len() < 100 {
             let mut padded = raw.to_vec();
             padded.resize(100, 255);
             raw = padded.into();
         }
         let mut offset = 0;
         while offset < raw.len() {
-            let end = if raw.len() - offset < 1700 {
+            let minimum_tail = if self.transport == Transport::Websocket {
+                320
+            } else {
+                100
+            };
+            let end = if raw.len() - offset < 1600 + minimum_tail {
                 raw.len()
             } else {
                 offset + 1600
@@ -565,7 +581,7 @@ impl Io {
     pub async fn prompt(&mut self, raw: Bytes, text: &str, event: Option<EventType>) -> Result<()> {
         let mut response =
             event.map_or_else(VoiceVaResponse::default, |event| terminal(event, None));
-        if self.raw_socket_audio {
+        if self.transport == Transport::Websocket && !raw.is_empty() {
             self.chunk(raw, event.is_none()).await?;
         } else if !raw.is_empty() || !text.is_empty() {
             response.prompts.push(Prompt {
@@ -667,6 +683,133 @@ pub(crate) fn validate_first(input: Input) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn local_audio_honors_input_settings_and_loops_back_on_both_transports() {
+        use crate::config::ProviderConfig;
+        use crate::proto::{EventInput, VoiceInput, voice_input::VoiceEncoding};
+
+        let mut config = Config::load(std::path::Path::new("config/local.yaml")).unwrap();
+        let grpc = &mut config.grpc.as_mut().unwrap().input_handling;
+        grpc.complete_timeout_msec = Some(4200);
+        grpc.incomplete_timeout_msec = Some(2300);
+        grpc.termchar = Some("DTMF_DIGIT_STAR".into());
+        let websocket = &mut config.websocket.as_mut().unwrap().input_handling;
+        websocket.no_input_timeout_msec = Some(7000);
+        websocket.dtmf_input_length = Some(3);
+        websocket.inter_digit_timeout_msec = Some(1500);
+        let ProviderConfig::Local {
+            echo_caller_audio, ..
+        } = &mut config.agents[0].provider
+        else {
+            panic!("expected a local agent");
+        };
+        *echo_caller_audio = true;
+        let gateway = Gateway::new(config, CancellationToken::new())
+            .await
+            .unwrap();
+        let speech = audio::load_prompt(std::path::Path::new("audio/welcome.wav")).unwrap();
+
+        tokio::time::timeout(Duration::from_secs(5), async {
+            for transport in [Transport::Grpc, Transport::Websocket] {
+                let start = Input::EventInput(EventInput {
+                    event_type: InputEvent::SessionStart as i32,
+                    ..Default::default()
+                });
+                let request = VoiceVaRequest {
+                    customer_org_id: "org".into(),
+                    conversation_id: "local-audio".into(),
+                    voice_va_input_type: Some(start.clone()),
+                    ..Default::default()
+                };
+                let mut session = gateway.attach(&request, transport).unwrap();
+                session.input.send(start).await.unwrap();
+                let greeting = session.output.recv().await.unwrap();
+                let controls = greeting.input_handling_config.unwrap();
+                let timers = controls.speech_timers.unwrap();
+                let dtmf = controls.dtmf_config.unwrap();
+                if transport == Transport::Grpc {
+                    assert_eq!(timers.no_input_timeout_msec, 5000);
+                    assert_eq!(timers.complete_timeout_msec, 4200);
+                    assert_eq!(timers.incomplete_timeout_msec, 2300);
+                    assert_eq!(dtmf.termchar(), DtmfDigits::DtmfDigitStar);
+                } else {
+                    let wire = crate::websocket::payload(greeting.clone());
+                    assert_eq!(
+                        wire["input_handling_config"]["speech_timers"]["no_input_timeout_msec"],
+                        7000
+                    );
+                    assert_eq!(dtmf.dtmf_input_length, 3);
+                    assert_eq!(dtmf.inter_digit_timeout_msec, 1500);
+                }
+                if greeting.response_type() != ResponseType::Final {
+                    while session.output.recv().await.unwrap().response_type()
+                        != ResponseType::Final
+                    {}
+                }
+
+                let custom = Input::EventInput(EventInput {
+                    event_type: InputEvent::CustomEvent as i32,
+                    name: "repeat_welcome".into(),
+                    ..Default::default()
+                });
+                if transport == Transport::Grpc {
+                    session.preserve();
+                    drop(session);
+                    session = gateway
+                        .attach(
+                            &VoiceVaRequest {
+                                voice_va_input_type: Some(custom.clone()),
+                                ..request
+                            },
+                            transport,
+                        )
+                        .unwrap();
+                }
+                session.input.send(custom).await.unwrap();
+                assert!(
+                    !session.output.recv().await.unwrap().prompts[0]
+                        .audio_content
+                        .is_empty()
+                );
+                if transport == Transport::Websocket {
+                    while session.output.recv().await.unwrap().response_type()
+                        != ResponseType::Final
+                    {}
+                }
+
+                session
+                    .input
+                    .send(Input::AudioInput(VoiceInput {
+                        caller_audio: speech.clone(),
+                        encoding: VoiceEncoding::MulawFormat as i32,
+                        sample_rate_hertz: audio::RATE as i32,
+                        is_single_utterance: true,
+                        ..Default::default()
+                    }))
+                    .await
+                    .unwrap();
+                assert_eq!(
+                    session.output.recv().await.unwrap().output_events[0].event_type(),
+                    EventType::StartOfInput
+                );
+                assert_eq!(
+                    session.output.recv().await.unwrap().output_events[0].event_type(),
+                    EventType::EndOfInput
+                );
+                let reply = session.output.recv().await.unwrap();
+                let audio = &reply.prompts[0].audio_content;
+                assert!(!audio.is_empty());
+                assert_eq!(audio.starts_with(b"RIFF"), transport == Transport::Grpc);
+                assert_eq!(
+                    reply.response_type() == ResponseType::Final,
+                    transport == Transport::Grpc
+                );
+            }
+        })
+        .await
+        .unwrap();
+    }
 
     #[test]
     fn handoff_preserves_only_supported_fields() {
