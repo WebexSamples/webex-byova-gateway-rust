@@ -298,7 +298,7 @@ impl SessionOptions {
                         Input::AudioInput(frame) => {
                             if frame.caller_audio.is_empty() || collecting_digits { continue; }
                             let normalized = io.normalize(&frame)?;
-                            let (start, mut end) = io.vad.observe(&normalized)?;
+                            let (start, mut end) = io.vad.observe(&normalized);
                             end |= frame.is_single_utterance && io.vad.end();
                             let raw = if frame.sample_rate_hertz == input_rate as i32 && frame.encoding() == input_encoding {
                                 frame.caller_audio

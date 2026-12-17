@@ -12,7 +12,7 @@ cargo clippy --locked --all-targets -- -D warnings
 cargo run --release --locked -- config/local.yaml
 ```
 
-The local profile binds gRPC at `127.0.0.1:50051` and WebSocket at `127.0.0.1:8765`. Discover the Local Playback agent, start a session, and send DTMF `5` for a transfer or `6` to end the call. The integration tests exercise both wire transports with the bundled prompts. The gRPC tests also cover the WxCC half-close between turns and the configurable no-input timer.
+The local profile binds gRPC at `127.0.0.1:50051` and WebSocket at `127.0.0.1:8765`. Discover the Local Playback agent, start a session, and send DTMF `5` for a transfer or `6` to end the call. Send `CUSTOM_EVENT` with the name `repeat_welcome` to replay the greeting. The integration tests exercise both wire transports with the bundled prompts, including the WxCC half-close between gRPC turns.
 
 From another terminal, run `curl -fsS http://127.0.0.1:8080/api/status` to read active sessions, total sessions started, and failures. For a different profile, pass its YAML path or set `GATEWAY_CONFIG`. Run `webex-byova-gateway --check-config PATH` to validate the file without starting listeners or contacting providers.
 
@@ -28,7 +28,7 @@ grpcurl -plaintext -import-path proto -proto voicevirtualagent.proto \
 
 | Provider | Settings |
 | --- | --- |
-| Local Audio | Set `audio_directory` to the directory with `welcome.wav`, `transferring.wav`, `goodbye.wav`, and `test-no-input.wav`. Use mono PCM16 WAV at 8–48 kHz and at most 30 seconds. Relative paths resolve from the process working directory. |
+| Local Audio | Set `audio_directory` to the directory with `welcome.wav`, `transferring.wav`, `goodbye.wav`, and `test-no-input.wav`. Use mono PCM16 WAV at 8–48 kHz and at most 30 seconds. Relative paths resolve from the process working directory. Set `echo_caller_audio: true` to play back detected speech in the same call without a cloud provider. The gateway keeps at most 15 seconds of audio in memory per echo. |
 | Google CES | Set the full `app` resource and optional `deployment` and `entry_agent`. Supply Google Application Default Credentials supported by `gcp_auth`, such as a mounted service-account credential file. Choose native CES gRPC (default) or `provider_transport: websocket`. Use `turn.input_audio_encoding` and `turn.input_sample_rate_hertz` for the provider input format. Set `output_linear24k: true` to request PCM and convert it to 8 kHz μ-law. |
 | Amazon Lex V2 | Set `region`, `bot_id`, `alias_id`, and `locale` to pin an alias, or use `lex_discovery` to find aliases at startup. Grant the gateway AWS identity `lex:RecognizeUtterance` and `lex:DeleteSession` on its runtime aliases. Use `transfer_intents` for additional handoff intents and `barge_in_enabled` for interruptible prompts. |
 
@@ -37,6 +37,12 @@ The YAML format is specific to Rust. Agents appear on both transports by default
 Lex discovery uses `lex:ListBots` and `lex:ListBotAliases` to pick the most recently updated available published alias for each matching bot. Configure `bot_names` to limit the bots exposed by the gateway. To include draft aliases, set `include_draft_alias: true`. Discovery preserves `aws_lex_connector: <name>` on gRPC and `aws_lex_websocket_connector: <name>` on WebSocket. Restart the gateway to refresh discovered aliases. [AWS Lex V2 permissions](https://docs.aws.amazon.com/service-authorization/latest/reference/list_lex-v2.html)
 
 The operator surface is structured logs, gRPC/HTTP health, and loopback status. The Python dashboard, audio recording, and direct-provider audio lab remain separate tools.
+
+## Configure caller input
+
+Set `input_handling` under either `grpc` or `websocket` to override the no-input timeout, DTMF digit count, inter-digit timeout, or terminating digit. `termchar` uses the BYOVA enum names, such as `DTMF_DIGIT_POUND`. gRPC also accepts `complete_timeout_msec` and `incomplete_timeout_msec` for speech collection. Webex applies these timers. The gateway uses its own voice activity detection to detect utterance boundaries.
+
+Without listener overrides, gRPC uses the top-level `no_input_timeout_msec` and WebSocket advertises 30 seconds. DTMF defaults depend on the provider. The WebSocket Lex connector streams raw 8 kHz G.711 µ-law audio in `CHUNK` frames before each turn's `FINAL`. The gRPC Lex connector returns WAV audio. [Webex WebSocket audio contract](https://developer.webex.com/webex-contact-center/docs/bring-your-own-virtual-agent-over-websocket#audio-format-and-chunking)
 
 ## Package for AWS sandbox testing
 
