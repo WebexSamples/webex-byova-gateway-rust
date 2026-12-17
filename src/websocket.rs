@@ -166,7 +166,7 @@ async fn voice(gateway: Gateway, mut socket: WebSocket) {
         reject(&mut socket, &id, 1, "bad_request", 400).await;
         return;
     }
-    let mut attachment = match gateway.attach(&request, Transport::Websocket) {
+    let mut attachment = match gateway.attach(&request, Transport::Websocket).await {
         Ok(attachment) => attachment,
         Err(error) => {
             let (code, status) = match error.code() {

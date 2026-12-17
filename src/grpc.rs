@@ -74,7 +74,6 @@ impl VoiceVirtualAgent for Service {
         tokio::spawn(async move {
             if let Err(error) = relay(gateway, &mut incoming, &output).await {
                 let reason = match error.message() {
-                    "conversation already has an active stream" => "active_stream",
                     "conversation already exists" => "existing_conversation",
                     "invalid conversation fields" => "invalid_conversation_fields",
                     "conversation identity is required" => "missing_conversation_identity",
@@ -107,7 +106,13 @@ async fn relay(
         return Ok(());
     };
     normalize_caller_audio(&mut first);
-    let mut attachment = gateway.attach(&first, Transport::Grpc)?;
+    let mut attachment = tokio::select! {
+        _ = shutdown.cancelled() => return Ok(()),
+        _ = output.closed() => return Ok(()),
+        attachment = gateway.attach(&first, Transport::Grpc) => attachment?,
+    };
+    let continuation = attachment.continuation_requested();
+    tokio::pin!(continuation);
     let mut pending = first.voice_va_input_type.take();
     let input = attachment.input.clone();
     let mut half_closed = false;
@@ -116,9 +121,18 @@ async fn relay(
     let mut final_sent = false;
     let mut deadline = Box::pin(tokio::time::sleep(Duration::ZERO));
     loop {
+        let turn_finished = final_sent && pending.is_none() && buffered_request.is_none();
         tokio::select! {
             _ = shutdown.cancelled() => return Ok(()),
-            _ = output.closed() => return Ok(()),
+            _ = output.closed() => {
+                if turn_finished { attachment.preserve(); }
+                return Ok(());
+            }
+            _ = &mut continuation, if turn_finished => {
+                attachment.preserve();
+                tracing::debug!("gRPC continuation took over a completed turn");
+                return Ok(());
+            }
             _ = &mut deadline, if half_closed => {
                 if awaiting_turn_result {
                     return Err(Status::deadline_exceeded("provider did not finish the turn"));
@@ -315,6 +329,60 @@ mod tests {
             assert_eq!(response.response_type(), ResponseType::Final);
             assert!(response.prompts[0].audio_content.starts_with(b"RIFF"));
             first.await.unwrap();
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn grpc_continuation_releases_completed_rpc_with_open_request_body() {
+        let config = Config::load(std::path::Path::new("config/local.yaml")).unwrap();
+        let gateway = Gateway::new(config, CancellationToken::new())
+            .await
+            .unwrap();
+        let start = VoiceVaRequest {
+            conversation_id: "overlapping-grpc-turns".into(),
+            customer_org_id: "sandbox".into(),
+            voice_va_input_type: Some(Input::EventInput(EventInput {
+                event_type: InputEvent::SessionStart as i32,
+                ..Default::default()
+            })),
+            ..Default::default()
+        };
+        let (requests, incoming) = mpsc::channel(1);
+        requests.send(Ok(start.clone())).await.unwrap();
+        let (output, mut responses) = mpsc::channel(1);
+        let previous = tokio::spawn({
+            let gateway = gateway.clone();
+            async move { relay(gateway, &mut ReceiverStream::new(incoming), &output).await }
+        });
+        tokio::time::timeout(Duration::from_secs(2), async {
+            assert_eq!(
+                responses.recv().await.unwrap().unwrap().response_type(),
+                ResponseType::Final
+            );
+            let next = VoiceVaRequest {
+                voice_va_input_type: Some(Input::EventInput(EventInput {
+                    event_type: InputEvent::NoInput as i32,
+                    ..Default::default()
+                })),
+                ..start
+            };
+            let (output, mut continuation) = mpsc::channel(1);
+            relay(
+                gateway.clone(),
+                &mut tokio_stream::iter([Ok(next)]),
+                &output,
+            )
+            .await
+            .expect("continuation should succeed while the old request body is still open");
+            let prompt = continuation.recv().await.unwrap().unwrap();
+            assert_eq!(prompt.response_type(), ResponseType::Final);
+            assert!(prompt.prompts[0].text.contains("did not hear"));
+            previous.await.unwrap().unwrap();
+            assert!(responses.recv().await.is_none());
+            assert!(requests.is_closed());
+            assert_eq!(gateway.status()["sessions_started"], 1);
         })
         .await
         .unwrap();

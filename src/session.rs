@@ -10,7 +10,7 @@ use std::{
 use anyhow::{Result, ensure};
 use bytes::Bytes;
 use prost_types::{Struct, Value, value::Kind};
-use tokio::sync::{OwnedMutexGuard, Semaphore, mpsc};
+use tokio::sync::{Notify, OwnedMutexGuard, Semaphore, mpsc};
 use tokio_util::sync::CancellationToken;
 use tonic::Status;
 
@@ -52,6 +52,8 @@ struct Session {
     agent: Arc<Agent>,
     input: mpsc::Sender<Input>,
     output: Arc<tokio::sync::Mutex<mpsc::Receiver<VoiceVaResponse>>>,
+    continuation: Semaphore,
+    handoff: Notify,
     cancel: CancellationToken,
 }
 
@@ -64,6 +66,20 @@ pub struct Attachment {
 }
 
 impl Attachment {
+    fn new(
+        session: Arc<Session>,
+        key: Key,
+        output: OwnedMutexGuard<mpsc::Receiver<VoiceVaResponse>>,
+    ) -> Self {
+        Self {
+            input: session.input.clone(),
+            session,
+            output,
+            key,
+            preserve: false,
+        }
+    }
+
     pub fn validate(&self, request: &VoiceVaRequest) -> Result<(), Status> {
         validate_input(request)?;
         // WxCC can omit IDs after the first message on a gRPC stream.
@@ -84,6 +100,15 @@ impl Attachment {
 
     pub fn preserve(&mut self) {
         self.preserve = true;
+    }
+
+    pub fn continuation_requested(&self) -> impl Future<Output = ()> + use<> {
+        let session = self.session.clone();
+        async move {
+            while session.continuation.available_permits() != 0 {
+                session.handoff.notified().await;
+            }
+        }
     }
 }
 
@@ -148,7 +173,7 @@ impl Gateway {
         })
     }
 
-    pub fn attach(
+    pub async fn attach(
         &self,
         request: &VoiceVaRequest,
         transport: Transport,
@@ -167,23 +192,60 @@ impl Gateway {
             org: request.customer_org_id.clone(),
             conversation: request.conversation_id.clone(),
         };
+        if is_start(request) {
+            return self.start(key, request);
+        }
+
+        let session = self
+            .0
+            .sessions
+            .lock()
+            .expect("session registry")
+            .get(&key)
+            .cloned()
+            .ok_or_else(|| Status::failed_precondition("SESSION_START is required"))?;
+        if transport == Transport::Websocket {
+            return Err(Status::already_exists("conversation already exists"));
+        }
+        if !request.virtual_agent_id.is_empty()
+            && request.virtual_agent_id != session.agent.config.id
+        {
+            return Err(Status::invalid_argument(
+                "request changed conversation identity",
+            ));
+        }
+        // Only one continuation can wait for the current stream's output lease.
+        let waiting = session
+            .continuation
+            .try_acquire()
+            .map_err(|_| Status::resource_exhausted("a continuation is already waiting"))?;
+        let output = match session.output.clone().try_lock_owned() {
+            Ok(output) => output,
+            Err(_) => {
+                session.handoff.notify_one();
+                tokio::select! {
+                    _ = session.cancel.cancelled() => {
+                        return Err(Status::failed_precondition("conversation has ended"));
+                    }
+                    result = tokio::time::timeout(
+                        Duration::from_secs(10), session.output.clone().lock_owned()
+                    ) => result.map_err(|_| Status::deadline_exceeded("previous turn did not finish"))?,
+                }
+            }
+        };
+        drop(waiting);
+        if session.cancel.is_cancelled() {
+            return Err(Status::failed_precondition("conversation has ended"));
+        }
+        Ok(Attachment::new(session, key, output))
+    }
+
+    fn start(&self, key: Key, request: &VoiceVaRequest) -> Result<Attachment, Status> {
         let mut sessions = self.0.sessions.lock().expect("session registry");
-        let start = is_start(request);
-        if let Some(session) = sessions.get(&key) {
-            if start || transport == Transport::Websocket || session.cancel.is_cancelled() {
-                return Err(Status::already_exists("conversation already exists"));
-            }
-            let attachment = Self::lease(key, session.clone())?;
-            if let Err(status) = attachment.validate(request) {
-                let mut attachment = attachment;
-                attachment.preserve();
-                return Err(status);
-            }
-            return Ok(attachment);
+        if sessions.contains_key(&key) {
+            return Err(Status::already_exists("conversation already exists"));
         }
-        if !start {
-            return Err(Status::failed_precondition("SESSION_START is required"));
-        }
+        let transport = key.transport;
         let agent = self
             .0
             .agents
@@ -223,9 +285,16 @@ impl Gateway {
             agent: agent.clone(),
             input,
             output: Arc::new(tokio::sync::Mutex::new(output)),
+            continuation: Semaphore::new(1),
+            handoff: Notify::new(),
             cancel: cancel.clone(),
         });
-        let attachment = Self::lease(key.clone(), session.clone())?;
+        let output = session
+            .output
+            .clone()
+            .try_lock_owned()
+            .expect("new session");
+        let attachment = Attachment::new(session.clone(), key.clone(), output);
         sessions.insert(key.clone(), session.clone());
         let session_sequence = self.0.started.fetch_add(1, Ordering::Relaxed) + 1;
         tracing::info!(
@@ -273,21 +342,6 @@ impl Gateway {
             drop(capacity);
         });
         Ok(attachment)
-    }
-
-    fn lease(key: Key, session: Arc<Session>) -> Result<Attachment, Status> {
-        let output = session
-            .output
-            .clone()
-            .try_lock_owned()
-            .map_err(|_| Status::already_exists("conversation already has an active stream"))?;
-        Ok(Attachment {
-            input: session.input.clone(),
-            session,
-            output,
-            key,
-            preserve: false,
-        })
     }
 }
 
@@ -722,7 +776,7 @@ mod tests {
                     voice_va_input_type: Some(start.clone()),
                     ..Default::default()
                 };
-                let mut session = gateway.attach(&request, transport).unwrap();
+                let mut session = gateway.attach(&request, transport).await.unwrap();
                 session.input.send(start).await.unwrap();
                 let greeting = session.output.recv().await.unwrap();
                 let controls = greeting.input_handling_config.unwrap();
@@ -764,6 +818,7 @@ mod tests {
                             },
                             transport,
                         )
+                        .await
                         .unwrap();
                 }
                 session.input.send(custom).await.unwrap();
